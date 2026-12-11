@@ -8,7 +8,7 @@ def git_run(cmd):
 
 def write_block(block_id, data):
     path = os.path.join(MEM_DIR, f"block{block_id}.txt")
-    with open(path, "W") as f:
+    with open(path, "w") as f:
         f.write(data)
 
         git_run(["git", "add", path])
