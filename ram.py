@@ -1,35 +1,21 @@
-import subprocess
-import os
+class ByteRAM:
+    def __init__(self, size_bytes: int):
+        self.size = size_bytes
+        self.mem = bytearray(size_bytes)
 
-MEM_DIR = "memory"
+    def _check_bounds(self, offset: int, length: int) -> None:
+        if offset < 0 or length < 0 or offset + length > self.size:
+            raise IndexError(f"Memory access out of bounds: offset={offset}, length={length}, size={self.size}")
 
-def git_run(cmd):
-    subprocess.run(cmd, check=True)
+    def write(self, offset: int, data: bytes) -> None:
+        self._check_bounds(offset, len(data))
+        self.mem[offset : offset + len(data)] = data
 
-def write_block(block_id, data):
-    path = os.path.join(MEM_DIR, f"block{block_id}.txt")
+    def read(self, offset: int, length: int) -> bytes:
+        self._check_bounds(offset, length)
+        return bytes(self.mem[offset : offset + length])
 
-    # Ensure memory directory + file exist
-    os.makedirs(MEM_DIR, exist_ok=True)
-    open(path, "a").close()
 
-    # Write data
-    with open(path, "w") as f:
-        f.write(data)
-
-    git_run(["git", "add", path])
-    git_run(["git", "commit", "-m", f"write block {block_id}", "--only", path])
-    git_run(["git", "push"])
-
-    print(f"[WRITE] Block {block_id} updated and synced.")
-    
-def read_block(block_id):
-    git_run(["git", "pull"])
-    path = os.path.join(MEM_DIR, f"block{block_id}.txt")
-    with open(path, "r") as f:
-        data = f.read()
-    print(f"[READ] Block {block_id} loaded from GitHub.")
-    return data
-
-write_block(0, "Hello from Git-powered RAM!")
-print(read_block(0))
+ram = ByteRAM(1024)  # 1 KB simulated RAM
+ram.write(16, b"HELLO")
+print(ram.read(16, 5))  # b"HELLO"
