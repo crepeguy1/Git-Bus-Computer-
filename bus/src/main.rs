@@ -163,6 +163,18 @@ fn main() -> Result<(), String> {
         bus.fetch()?;
         let mut io = bus.read_chip("io.bin", 16)?;
 
+        // If Go DMA controller finished a sector transfer, refresh ram.bin & acknowledge
+        if io[0x06] == 0x02 {
+            println!("DMA transfer complete! Reloading ram.bin from Git bus...");
+            ram = bus.read_chip("ram.bin", 4096)?;
+            io[0x06] = 0x00;
+            bus.commit_chips(&[("io.bin", &io)], "[CPU  #DMA ] ACK DMA_DONE -> io.bin")?;
+        } else if io[0x06] == 0x01 {
+            // Waiting on Go DMA controller to finish sector transfer
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            continue;
+        }
+
         if cpu[0x05] != 0x00 {
             println!("CPU halted (status=0x{:02X}).", cpu[0x05]);
             break;
