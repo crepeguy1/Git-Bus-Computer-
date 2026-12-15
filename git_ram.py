@@ -1,134 +1,139 @@
 import os
 import subprocess
+import tempfile
 
 
-class GitBackedFileRAM:
+class GitBusRAM:
+    """
+    Git-attached RAM:
+      - `ram.bin` is NEVER directly written to by Python.
+      - Every write commits & pushes straight to the Git remote via Git plumbing.
+      - `ram.bin` is materialized locally solely by pulling from the Git remote.
+    """
+
     def __init__(
         self,
-        filepath: str = "ram.bin",
+        filename: str = "ram.bin",
         size_bytes: int = 16384,  # 256 blocks * 64 bytes
         repo_dir: str = ".",
-        auto_git: bool = False,
+        branch: str = "ram-bus",
+        pull_on_read: bool = False,
     ):
-        self.filepath = filepath
+        self.filename = filename
+        self.repo_dir = os.path.abspath(repo_dir)
+        self.filepath = os.path.join(self.repo_dir, filename)
         self.size = size_bytes
-        self.repo_dir = repo_dir
-        self.auto_git = auto_git
-        self._init_file()
+        self.branch = branch
+        self.pull_on_read = pull_on_read
 
-    def _init_file(self) -> None:
-        parent = os.path.dirname(os.path.abspath(self.filepath))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
+        self._bootstrap_or_pull()
 
-        if not os.path.exists(self.filepath):
-            with open(self.filepath, "wb") as f:
-                f.write(b"\x00" * self.size)
-        elif os.path.getsize(self.filepath) != self.size:
-            with open(self.filepath, "r+b") as f:
-                f.truncate(self.size)
-
-    def _check_bounds(self, offset: int, length: int) -> None:
-        if offset < 0 or length < 0 or offset + length > self.size:
-            raise IndexError(
-                f"Out of bounds: offset={offset}, length={length}, size={self.size}"
-            )
-
-    def _git(self, *args: str) -> None:
-        subprocess.run(["git", *args], cwd=self.repo_dir, check=True)
-
-    def sync_pull(self) -> None:
-        self._git("pull", "--ff-only")
-        self._init_file()
-
-    def sync_push(self, message: str = "ram: update memory image") -> None:
-        self._git("add", self.filepath)
-        status = subprocess.run(
-            ["git", "status", "--porcelain", self.filepath],
+    def _git(
+        self,
+        *args: str,
+        input_bytes: bytes | None = None,
+        env: dict[str, str] | None = None,
+    ) -> bytes:
+        full_env = os.environ.copy()
+        if env:
+            full_env.update(env)
+        res = subprocess.run(
+            ["git", *args],
             cwd=self.repo_dir,
+            input=input_bytes,
             capture_output=True,
-            text=True,
+            env=full_env,
             check=True,
         )
-        if status.stdout.strip():
-            self._git("commit", "-m", message)
-            self._git("push")
+        return res.stdout
 
-    def write(self, offset: int, data: bytes, commit_msg: str | None = None) -> None:
-        self._check_bounds(offset, len(data))
-        if self.auto_git:
-            self.sync_pull()
+    def _bootstrap_or_pull(self) -> None:
+        """Ensure `ram.bin` exists on the remote branch, then pull it down."""
+        self._git("fetch", "origin", self.branch)
+        try:
+            self.pull_ram()
+        except subprocess.CalledProcessError:
+            self._commit_and_push_image(
+                bytes(self.size),
+                f"[BUS INIT] allocate {self.size}B ({self.filename})",
+            )
+            self.pull_ram()
 
-        with open(self.filepath, "r+b") as f:
-            f.seek(offset)
-            f.write(data)
+    def pull_ram(self) -> None:
+        """Fetch remote repo state and let Git materialize `ram.bin` on disk."""
+        self._git("fetch", "origin", self.branch)
+        self._git("checkout", f"origin/{self.branch}", "--", self.filename)
 
-        if self.auto_git:
-            msg = commit_msg or f"ram: write {len(data)}B at 0x{offset:04x}"
-            self.sync_push(msg)
+    def _commit_and_push_image(self, image_bytes: bytes, message: str) -> None:
+        """Push a full RAM image directly to the Git remote without touching local disk."""
+        remote_ref = f"origin/{self.branch}"
+        parent_commit = self._git("rev-parse", remote_ref).decode().strip()
+
+        blob_sha = (
+            self._git("hash-object", "-w", "--stdin", input_bytes=image_bytes)
+            .decode()
+            .strip()
+        )
+
+        with tempfile.NamedTemporaryFile(delete=False) as tmp_idx:
+            tmp_idx_path = tmp_idx.name
+        os.unlink(tmp_idx_path)
+
+        try:
+            idx_env = {"GIT_INDEX_FILE": tmp_idx_path}
+            self._git("read-tree", parent_commit, env=idx_env)
+            self._git(
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                f"100644,{blob_sha},{self.filename}",
+                env=idx_env,
+            )
+            tree_sha = self._git("write-tree", env=idx_env).decode().strip()
+        finally:
+            if os.path.exists(tmp_idx_path):
+                os.unlink(tmp_idx_path)
+
+        new_commit = (
+            self._git("commit-tree", tree_sha, "-p", parent_commit, "-m", message)
+            .decode()
+            .strip()
+        )
+        self._git("push", "origin", f"{new_commit}:refs/heads/{self.branch}")
+
+    def write(self, offset: int, data: bytes, label: str = "") -> None:
+        """Write bytes by pushing to the Git repo first, then pulling into `ram.bin`."""
+        if offset < 0 or offset + len(data) > self.size:
+            raise IndexError(
+                f"RAM write out of bounds: offset={offset}, len={len(data)}, size={self.size}"
+            )
+
+        self._git("fetch", "origin", self.branch)
+        remote_ref = f"origin/{self.branch}"
+        current = bytearray(self._git("show", f"{remote_ref}:{self.filename}"))
+
+        if len(current) < self.size:
+            current.extend(b"\x00" * (self.size - len(current)))
+        else:
+            current = current[: self.size]
+
+        current[offset : offset + len(data)] = data
+        tag = f" ({label})" if label else ""
+        msg = f"[BUS WRITE] 0x{offset:04X} <- {data.hex(' ').upper()}{tag}"
+
+        self._commit_and_push_image(bytes(current), msg)
+        self.pull_ram()
 
     def read(self, offset: int, length: int) -> bytes:
-        self._check_bounds(offset, length)
-        if self.auto_git:
-            self.sync_pull()
+        """Read bytes from the Git-populated `ram.bin` file."""
+        if offset < 0 or length < 0 or offset + length > self.size:
+            raise IndexError(
+                f"RAM read out of bounds: offset={offset}, len={length}, size={self.size}"
+            )
+
+        if self.pull_on_read:
+            self.pull_ram()
 
         with open(self.filepath, "rb") as f:
             f.seek(offset)
             return f.read(length)
-
-    @classmethod
-    def from_block_files(
-        cls,
-        mem_dir: str = "memory",
-        num_blocks: int = 256,
-        block_size: int = 64,
-        filepath: str = "ram.bin",
-        repo_dir: str = ".",
-        auto_git: bool = False,
-    ) -> "GitBackedFileRAM":
-        total_size = num_blocks * block_size
-        image = bytearray(total_size)
-
-        for i in range(num_blocks):
-            block_path = os.path.join(mem_dir, f"block{i}.txt")
-            if os.path.exists(block_path):
-                with open(block_path, "rb") as f:
-                    raw = f.read(block_size)
-                start = i * block_size
-                image[start : start + len(raw)] = raw
-
-        parent = os.path.dirname(os.path.abspath(filepath))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-
-        with open(filepath, "wb") as out:
-            out.write(image)
-
-        return cls(
-            filepath=filepath,
-            size_bytes=total_size,
-            repo_dir=repo_dir,
-            auto_git=auto_git,
-        )
-
-
-if __name__ == "__main__":
-    # 1. Pack 256 block*.txt files into ram.bin (256 * 64 = 16,384 bytes).
-    #    Keep auto_git=False while testing locally so you don't spam commits/pushes.
-    ram = GitBackedFileRAM.from_block_files(
-        mem_dir="memory",
-        num_blocks=256,
-        block_size=64,
-        filepath="ram.bin",
-        auto_git=False,
-    )
-
-    # 2. Byte-addressable read/write
-    ram.write(0, b"BOOT")
-    ram.write(64, b"BLOCK_1_DATA")
-    print("Offset 0..4:", ram.read(0, 4))
-    print("Offset 64..76:", ram.read(64, 12))
-
-    # 3. Optional manual Git sync when ready:
-    # ram.sync_pull()
-    # ram.sync_push("ram: initial packed image")
