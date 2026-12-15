@@ -29,7 +29,7 @@ def main() -> None:
     mb = GitMotherboard(repo_dir=repo_dir, branch="hw-bus")
     key_count = 0
 
-    print("⌨️  GitBus Keyboard Controller online!")
+    print("  GitBus Keyboard Controller online!")
     print("Press W / A / S / D to send hardware key interrupts over Git (or Q to quit).\n")
 
     while True:
