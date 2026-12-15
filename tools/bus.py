@@ -1,0 +1,108 @@
+import os
+import subprocess
+import tempfile
+
+CHIP_SIZES = {
+    "cpu.bin": 16,
+    "ram.bin": 4096,
+    "vram.bin": 256,
+    "disk.bin": 65536,
+    "io.bin": 16,
+}
+
+
+class GitMotherboard:
+    def __init__(self, repo_dir: str = ".", branch: str = "hw-bus"):
+        self.repo_dir = os.path.abspath(repo_dir)
+        self.branch = branch
+
+    def git(
+        self,
+        *args: str,
+        input_bytes: bytes | None = None,
+        env: dict[str, str] | None = None,
+    ) -> bytes:
+        full_env = os.environ.copy()
+        if env:
+            full_env.update(env)
+        res = subprocess.run(
+            ["git", *args],
+            cwd=self.repo_dir,
+            input=input_bytes,
+            capture_output=True,
+            env=full_env,
+            check=True,
+        )
+        return res.stdout
+
+    def fetch(self) -> None:
+        self.git("fetch", "origin", self.branch)
+
+    def read_chip(self, chip_name: str, fetch_first: bool = True) -> bytearray:
+        if fetch_first:
+            self.fetch()
+        raw = self.git("show", f"origin/{self.branch}:{chip_name}")
+        expected = CHIP_SIZES.get(chip_name)
+        buf = bytearray(raw)
+        if expected is not None:
+            if len(buf) < expected:
+                buf.extend(b"\x00" * (expected - len(buf)))
+            else:
+                buf = buf[:expected]
+        return buf
+
+    def commit_chips(
+        self,
+        updates: dict[str, bytes],
+        message: str,
+        max_retries: int = 4,
+    ) -> str:
+        """
+        Atomically commit & push one or more updated .bin chip images to `hw-bus`.
+        Automatically retries if another hardware component pushed concurrently.
+        """
+        for attempt in range(max_retries):
+            self.fetch()
+            remote_ref = f"origin/{self.branch}"
+            parent_commit = self.git("rev-parse", remote_ref).decode().strip()
+
+            with tempfile.NamedTemporaryFile(delete=False) as tmp_idx:
+                tmp_idx_path = tmp_idx.name
+            os.unlink(tmp_idx_path)
+
+            try:
+                idx_env = {"GIT_INDEX_FILE": tmp_idx_path}
+                self.git("read-tree", parent_commit, env=idx_env)
+
+                for filename, data in updates.items():
+                    blob_sha = (
+                        self.git("hash-object", "-w", "--stdin", input_bytes=data)
+                        .decode()
+                        .strip()
+                    )
+                    self.git(
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        f"100644,{blob_sha},{filename}",
+                        env=idx_env,
+                    )
+
+                tree_sha = self.git("write-tree", env=idx_env).decode().strip()
+            finally:
+                if os.path.exists(tmp_idx_path):
+                    os.unlink(tmp_idx_path)
+
+            new_commit = (
+                self.git("commit-tree", tree_sha, "-p", parent_commit, "-m", message)
+                .decode()
+                .strip()
+            )
+
+            try:
+                self.git("push", "origin", f"{new_commit}:refs/heads/{self.branch}")
+                return new_commit
+            except subprocess.CalledProcessError:
+                if attempt == max_retries - 1:
+                    raise
+        raise RuntimeError("Unreachable")

@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GitBus GPU — Live CRT Monitor</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+  <header>
+    <div class="title">
+      <h1> GitBus GPU — Virtual CRT Monitor</h1>
+      <p>Rendering <code>vram.bin</code> (64×32) &amp; <code>cpu.bin</code> directly from Git commits</p>
+    </div>
+    <div class="controls">
+      <input id="repoInput" type="text" value="crepeguy1/git-ram" style="width: 165px;" />
+      <input id="branchInput" type="text" value="hw-bus" style="width: 90px;" />
+      <select id="themeSelect">
+        <option value="green">Phosphor Green</option>
+        <option value="amber">Amber CRT</option>
+        <option value="white">Paper White</option>
+      </select>
+      <button id="refreshBtn">Sync Now</button>
+      <button id="liveBtn">● LIVE: OFF</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <div class="card-header">
+        <span>FRAMEBUFFER: <code>vram.bin</code> (256B / 64×32px)</span>
+        <span id="frameInfo">Frame —</span>
+      </div>
+
+      <div class="crt-bezel">
+        <canvas id="crt" width="640" height="320"></canvas>
+      </div>
+
+      <div class="scrubber">
+        <div class="scrubber-row">
+          <button id="prevBtn">◀ Prev</button>
+          <input id="commitSlider" type="range" min="0" max="0" value="0" />
+          <button id="nextBtn">Next ▶</button>
+        </div>
+        <div class="commit-banner">
+          <span class="commit-msg" id="commitMsg">Loading bus history...</span>
+          <span class="commit-sha" id="commitSha">-------</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <span>SILICON STATE: <code>cpu.bin</code> (16B)</span>
+        <span id="cpuStatus" class="status-pill status-run">—</span>
+      </div>
+
+      <div class="reg-grid" id="regGrid"></div>
+
+      <div class="card-header" style="margin-top: 4px;">
+        <span>BUS COMMIT TRACE (<code>hw-bus</code>)</span>
+        <span id="commitCount">0 commits</span>
+      </div>
+      <div class="history-list" id="historyList"></div>
+    </section>
+  </main>
+
+  <script src="gpu.js"></script>
+</body>
+</html>
