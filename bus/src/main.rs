@@ -1,0 +1,220 @@
+use std::env;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+const DIRTY_CPU: u8 = 0x01;
+const DIRTY_RAM: u8 = 0x02;
+const DIRTY_VRAM: u8 = 0x04;
+const DIRTY_IO: u8 = 0x08;
+
+unsafe extern "C" {
+    fn cpu_step(
+        cpu: *mut u8,
+        ram: *mut u8,
+        vram: *mut u8,
+        io: *mut u8,
+        trace_out: *mut i8,
+        trace_cap: u32,
+    ) -> u8;
+}
+
+
+struct GitBus {
+    repo_dir: String,
+    branch: String,
+}
+
+impl GitBus {
+    fn new(repo_dir: &str, branch: &str) -> Self {
+        Self {
+            repo_dir: repo_dir.to_string(),
+            branch: branch.to_string(),
+        }
+    }
+
+    fn git(&self, args: &[&str], stdin_bytes: Option<&[u8]>, extra_env: Option<(&str, &str)>) -> Result<Vec<u8>, String> {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(&self.repo_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if stdin_bytes.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        if let Some((k, v)) = extra_env {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn git: {e}"))?;
+        if let Some(data) = stdin_bytes {
+            child.stdin.take().unwrap().write_all(data).map_err(|e| e.to_string())?;
+        }
+
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(out.stdout)
+    }
+
+    fn fetch(&self) -> Result<(), String> {
+        self.git(&["fetch", "origin", &self.branch], None, None)?;
+        Ok(())
+    }
+
+    fn read_chip(&self, name: &str, expected_len: usize) -> Result<Vec<u8>, String> {
+        let spec = format!("origin/{}:{}", self.branch, name);
+        let mut data = self.git(&["show", &spec], None, None)?;
+        data.resize(expected_len, 0);
+        Ok(data)
+    }
+
+    fn commit_chips(&self, updates: &[(&str, &[u8])], message: &str) -> Result<String, String> {
+        for attempt in 0..4 {
+            self.fetch()?;
+            let remote_ref = format!("origin/{}", self.branch);
+            let parent = String::from_utf8(self.git(&["rev-parse", &remote_ref], None, None)?)
+                .map_err(|e| e.to_string())?
+                .trim()
+                .to_string();
+
+            let tmp_idx = env::temp_dir().join(format!("git_bus_idx_{}_{}", std::process::id(), attempt));
+            let _ = fs::remove_file(&tmp_idx);
+            let idx_str = tmp_idx.to_str().unwrap();
+
+            let tree_sha = (|| -> Result<String, String> {
+                self.git(&["read-tree", &parent], None, Some(("GIT_INDEX_FILE", idx_str)))?;
+                for (filename, bytes) in updates {
+                    let blob_sha = String::from_utf8(
+                        self.git(&["hash-object", "-w", "--stdin"], Some(bytes), None)?,
+                    )
+                    .map_err(|e| e.to_string())?
+                    .trim()
+                    .to_string();
+
+                    let cacheinfo = format!("100644,{},{}", blob_sha, filename);
+                    self.git(
+                        &["update-index", "--add", "--cacheinfo", &cacheinfo],
+                        None,
+                        Some(("GIT_INDEX_FILE", idx_str)),
+                    )?;
+                }
+                let tree = String::from_utf8(
+                    self.git(&["write-tree"], None, Some(("GIT_INDEX_FILE", idx_str)))?,
+                )
+                .map_err(|e| e.to_string())?
+                .trim()
+                .to_string();
+                Ok(tree)
+            })();
+
+            let _ = fs::remove_file(&tmp_idx);
+            let tree_sha = tree_sha?;
+
+            let commit_sha = String::from_utf8(
+                self.git(&["commit-tree", &tree_sha, "-p", &parent, "-m", message], None, None)?,
+            )
+            .map_err(|e| e.to_string())?
+            .trim()
+            .to_string();
+
+            let refspec = format!("{}:refs/heads/{}", commit_sha, self.branch);
+            if self.git(&["push", "origin", &refspec], None, None).is_ok() {
+                return Ok(commit_sha);
+            }
+        }
+        Err("Failed to push after retries".to_string())
+    }
+}
+
+fn render_vram_ascii(vram: &[u8]) {
+    println!("\n┌────────────────────────────────────────────────────────────────┐");
+    for y in 0..32 {
+        print!("│");
+        for x in 0..64 {
+            let byte_idx = (y * 8) + (x / 8);
+            let mask = 0x80 >> (x % 8);
+            if (vram[byte_idx] & mask) != 0 {
+                print!("█");
+            } else {
+                print!(" ");
+            }
+        }
+        println!("│");
+    }
+    println!("└────────────────────────────────────────────────────────────────┘");
+}
+
+fn main() -> Result<(), String> {
+    let repo_dir = if Path::new("SPEC.md").exists() { "." } else { ".." };
+    let bus = GitBus::new(repo_dir, "hw-bus");
+
+    println!("Connecting to Git motherboard (origin/hw-bus)...");
+    bus.fetch()?;
+    let mut cpu = bus.read_chip("cpu.bin", 16)?;
+    let mut ram = bus.read_chip("ram.bin", 4096)?;
+    let mut vram = bus.read_chip("vram.bin", 256)?;
+
+    loop {
+        // Refresh io.bin each cycle in case keyboard or disk DMA updated it
+        bus.fetch()?;
+        let mut io = bus.read_chip("io.bin", 16)?;
+
+        if cpu[0x05] != 0x00 {
+            println!("CPU halted (status=0x{:02X}).", cpu[0x05]);
+            break;
+        }
+
+        let mut trace_buf = [0i8; 128];
+        let dirty = unsafe {
+            cpu_step(
+                cpu.as_mut_ptr(),
+                ram.as_mut_ptr(),
+                vram.as_mut_ptr(),
+                io.as_mut_ptr(),
+                trace_buf.as_mut_ptr(),
+                trace_buf.len() as u32,
+            )
+        };
+
+        let trace = unsafe { std::ffi::CStr::from_ptr(trace_buf.as_ptr()) }
+            .to_string_lossy()
+            .to_string();
+        let cycles = u16::from_le_bytes([cpu[0x0E], cpu[0x0F]]);
+
+        let mut updates: Vec<(&str, &[u8])> = Vec::new();
+        let mut changed_names: Vec<&str> = Vec::new();
+
+        if (dirty & DIRTY_CPU) != 0 {
+            updates.push(("cpu.bin", &cpu));
+            changed_names.push("cpu.bin");
+        }
+        if (dirty & DIRTY_RAM) != 0 {
+            updates.push(("ram.bin", &ram));
+            changed_names.push("ram.bin");
+        }
+        if (dirty & DIRTY_VRAM) != 0 {
+            updates.push(("vram.bin", &vram));
+            changed_names.push("vram.bin");
+        }
+        if (dirty & DIRTY_IO) != 0 {
+            updates.push(("io.bin", &io));
+            changed_names.push("io.bin");
+        }
+
+        let msg = format!(
+            "[CPU  #{:04}] {} -> {}",
+            cycles,
+            trace,
+            changed_names.join(", ")
+        );
+        let sha = bus.commit_chips(&updates, &msg)?;
+        println!("{} [{}]", msg, &sha[..7]);
+    }
+
+    render_vram_ascii(&vram);
+    Ok(())
+}
