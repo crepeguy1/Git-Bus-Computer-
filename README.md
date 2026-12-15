@@ -69,3 +69,6 @@ git log origin/ram-bus --oneline
 | **Write Latency** | ~10 ns | ~1,000 ms |
 | **Throughput** | ~50 GB/s | ~8 KB/s |
 | **Persistence** | Volatile | Hosted on GitHub |
+
+## Future updates
+Planning on possibly emulating a whole computer with this project, but for now, this is what it will be for a bit
