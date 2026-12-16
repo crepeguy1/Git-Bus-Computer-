@@ -1,4 +1,4 @@
-# Git-Bus Computer 🖥️🔌
+# Git-Bus Computer 
 
 **A complete, multi-chip virtual computer where a Git repository is the motherboard bus.**
 
@@ -197,5 +197,3 @@ e975e4d [CPU  #0007] HALT -> cpu.bin
 
 ---
 
-## Disclaimer
-Built as an experimental "I wonder if I could actually make this work" systems project. Please do not use GitHub as a system bus in production.
