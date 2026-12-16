@@ -170,6 +170,29 @@ python -c "from pc.hardware_profile import RAM_CAPACITY_BYTES; from pc.sparse_de
 
 Expected output: `78 56 34 12`. Each batch temporarily materializes the guest's 128 MiB RAM image locally; only changed 4 KiB pages are added to Git.
 
+### Run the protected-mode Fibonacci workload
+
+This second IA-32 demo enters 32-bit protected mode, writes ten Fibonacci values as 32-bit integers at RAM address `0x0300`, and halts. It is separate from `programs/fibonacci.asm`, which targets the original custom 8-bit CPU. Initialization and execution write commits to `origin/hw-bus`:
+
+```powershell
+python -m pc.run_ia32 --init-protected-fibonacci
+python -m pc.run_ia32 --steps 102 --batch-size 102 --trace
+python -c "import struct; from pc.hardware_profile import RAM_CAPACITY_BYTES; from pc.sparse_device import GitSparseDevice; from tools.bus import GitMotherboard; data=GitSparseDevice(GitMotherboard(), 'ram', RAM_CAPACITY_BYTES).read(0x300, 40); print(struct.unpack('<10I', data))"
+```
+
+Expected values: `(0, 1, 1, 2, 3, 5, 8, 13, 21, 34)`. This is a small CPU/bus validation workload, not an operating-system or commercial-game loader.
+
+### Load a raw 32-bit flat binary
+
+The runner can load a local raw binary, initialize the CPU entry point, and commit both to the Git bus. The entry address must lie within the loaded bytes. This format has no executable headers, relocations, or operating-system support; Windows `.exe`/PE files (including Halo) are rejected. Unmodified RAM pages are preserved, so use a separate test branch if existing bus memory matters.
+
+```powershell
+python -m pc.run_ia32 --load-raw programs\my-program.bin --load-address 0x1000 --entry 0x1000
+python -m pc.run_ia32 --steps 100 --batch-size 100 --trace
+```
+
+These commands write to `origin/hw-bus` unless `--repo` and `--branch` point to a separate test bus. The loader only supports raw 32-bit code using instructions implemented by this experimental CPU; it is not a general executable loader or a way to run Halo.
+
 ## Tests
 
 From the repository root:

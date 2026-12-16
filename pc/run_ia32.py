@@ -20,6 +20,9 @@ STATUS_HALTED = 1
 STATUS_FAULT = 0xFF
 CPU_CHIP = "ia32-cpu.bin"
 RAM_DEVICE = "ram"
+FIBONACCI_RESULT_ADDRESS = 0x300
+FIBONACCI_RESULT_COUNT = 10
+FIBONACCI_STEP_COUNT = 102
 DEFAULT_SEGMENTS = (
     (0, 0, 0xFFFFFFFF, 0x9B, 0xC0),
     (0, 0, 0xFFFFFFFF, 0x93, 0xC0),
@@ -88,6 +91,16 @@ def upgrade_cpu_state(state: bytes) -> bytes:
     )
 
 
+def parse_guest_address(value: str) -> int:
+    try:
+        address = int(value, 0)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("address must be an integer (decimal or 0x-prefixed)") from exc
+    if not 0 <= address < 1 << 32:
+        raise argparse.ArgumentTypeError("address must fit in an unsigned 32-bit integer")
+    return address
+
+
 def create_demo_machine() -> tuple[bytes, bytes]:
     cpu_state = encode_cpu_state((0,) * 8, eip=0)
     program = bytes(
@@ -101,6 +114,67 @@ def create_demo_machine() -> tuple[bytes, bytes]:
         ]
     )
     return cpu_state, program
+
+
+def create_protected_fibonacci_machine() -> tuple[bytes, bytes]:
+    cpu_state = encode_cpu_state((0,) * 8, eip=0)
+    program = bytearray(
+        [
+            0x0F, 0x01, 0x15, 0x80, 0x00, 0x00, 0x00,  # LGDT [0x80]
+            0xB8, 0x01, 0x00, 0x00, 0x00,              # MOV EAX, 1
+            0x0F, 0x22, 0xC0,                          # MOV CR0, EAX
+            0xEA, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00,  # JMP far, patched below
+        ]
+    )
+    protected_entry = len(program)
+    struct.pack_into("<I", program, 16, protected_entry)
+    program.extend(
+        [
+            0xB8, 0x10, 0x00, 0x00, 0x00,              # MOV EAX, data selector
+            0x8E, 0xD8,                                # MOV DS, AX
+            0x8E, 0xD0,                                # MOV SS, AX
+            0xB8, 0x00, 0x00, 0x00, 0x00,              # MOV EAX, 0
+            0xBB, 0x01, 0x00, 0x00, 0x00,              # MOV EBX, 1
+            0xB9, 0x00, 0x00, 0x00, 0x00,              # MOV ECX, 0
+            0xBF, 0x00, 0x03, 0x00, 0x00,              # MOV EDI, 0x300
+            0x89, 0x07,                                # loop: MOV [EDI], EAX
+            0x83, 0xC7, 0x04,                          # ADD EDI, 4
+            0x89, 0xDA,                                # MOV EDX, EBX
+            0x01, 0xD8,                                # ADD EAX, EBX
+            0x89, 0xC3,                                # MOV EBX, EAX
+            0x89, 0xD0,                                # MOV EAX, EDX
+            0x41,                                      # INC ECX
+            0x83, 0xF9, FIBONACCI_RESULT_COUNT,        # CMP ECX, 10
+            0x75, 0xED,                                # JNZ loop
+            0xF4,                                      # HLT
+        ]
+    )
+
+    memory = bytearray(0x118)
+    memory[:len(program)] = program
+    memory[0x80:0x86] = struct.pack("<HI", 0x17, 0x100)
+    _write_gdt_descriptor(memory, 0x108, 0, 0xFFFFF, 0x9A, 0xC0)
+    _write_gdt_descriptor(memory, 0x110, 0, 0xFFFFF, 0x92, 0xC0)
+    return cpu_state, bytes(memory)
+
+
+def _write_gdt_descriptor(
+    memory: bytearray,
+    address: int,
+    base: int,
+    limit: int,
+    access: int,
+    flags: int,
+) -> None:
+    memory[address:address + 8] = struct.pack(
+        "<HHBBBB",
+        limit & 0xFFFF,
+        base & 0xFFFF,
+        (base >> 16) & 0xFF,
+        access,
+        ((limit >> 16) & 0x0F) | flags,
+        (base >> 24) & 0xFF,
+    )
 
 
 def build_runner(output_path: Path) -> None:
@@ -139,6 +213,46 @@ def initialize_demo(motherboard: GitMotherboard) -> str:
     )
     if commit is None:
         raise RuntimeError("Demo initialization produced no Git changes")
+    return commit
+
+
+def initialize_protected_fibonacci(motherboard: GitMotherboard) -> str:
+    cpu_state, memory = create_protected_fibonacci_machine()
+    ram = GitSparseDevice(motherboard, RAM_DEVICE, RAM_CAPACITY_BYTES)
+    ram.write(0, memory)
+    commit = ram.commit(
+        "[IA32 BIOS] INITIALIZE protected-mode Fibonacci program",
+        {CPU_CHIP: cpu_state},
+    )
+    if commit is None:
+        raise RuntimeError("Protected-mode Fibonacci initialization produced no Git changes")
+    return commit
+
+
+def initialize_raw_binary(
+    motherboard: GitMotherboard,
+    program: bytes,
+    load_address: int,
+    entry_address: int,
+) -> str:
+    if not program:
+        raise ValueError("raw binary must not be empty")
+    if program.startswith(b"MZ"):
+        raise ValueError("MZ/PE executables are not supported by the raw flat-binary loader")
+    if load_address < 0 or len(program) > RAM_CAPACITY_BYTES - load_address:
+        raise ValueError("raw binary does not fit in guest RAM at the selected load address")
+    if not load_address <= entry_address < load_address + len(program):
+        raise ValueError("entry address must point inside the loaded raw binary")
+
+    cpu_state = encode_cpu_state((0,) * 8, eip=entry_address)
+    ram = GitSparseDevice(motherboard, RAM_DEVICE, RAM_CAPACITY_BYTES)
+    ram.write(load_address, program)
+    commit = ram.commit(
+        f"[IA32 BIOS] LOAD raw flat binary at 0x{load_address:08X}",
+        {CPU_CHIP: cpu_state},
+    )
+    if commit is None:
+        raise RuntimeError("Raw binary initialization produced no Git changes")
     return commit
 
 
@@ -196,6 +310,26 @@ def main() -> None:
     parser.add_argument("--repo", default=".", help="Git checkout containing the bus remote")
     parser.add_argument("--branch", default="hw-bus", help="Git bus branch")
     parser.add_argument("--init-demo", action="store_true", help="Initialize the test program")
+    parser.add_argument(
+        "--init-protected-fibonacci",
+        action="store_true",
+        help="Initialize a protected-mode Fibonacci workload",
+    )
+    parser.add_argument(
+        "--load-raw",
+        type=Path,
+        help="Load a local raw 32-bit flat binary (not an EXE or operating-system image)",
+    )
+    parser.add_argument(
+        "--load-address",
+        type=parse_guest_address,
+        help="Guest RAM address for --load-raw (default: 0x1000)",
+    )
+    parser.add_argument(
+        "--entry",
+        type=parse_guest_address,
+        help="Absolute guest entry address inside the raw binary (default: load address)",
+    )
     parser.add_argument("--steps", type=int, default=0, help="Maximum instructions to execute")
     parser.add_argument(
         "--batch-size",
@@ -210,13 +344,48 @@ def main() -> None:
         parser.error("--steps cannot be negative")
     if args.batch_size < 1:
         parser.error("--batch-size must be at least one")
-    if args.steps == 0 and not args.init_demo:
-        parser.error("specify --steps, --init-demo, or both")
+    initialization_options = (
+        args.init_demo,
+        args.init_protected_fibonacci,
+        args.load_raw is not None,
+    )
+    if sum(initialization_options) > 1:
+        parser.error("choose only one initialization option")
+    if args.load_raw is None and (args.load_address is not None or args.entry is not None):
+        parser.error("--load-address and --entry require --load-raw")
+    if args.steps == 0 and not any(initialization_options):
+        parser.error("specify --steps, an initialization option, or both")
 
     motherboard = GitMotherboard(repo_dir=os.path.abspath(args.repo), branch=args.branch)
     if args.init_demo:
         commit = initialize_demo(motherboard)
         print(f"Initialized IA-32 demo on origin/{args.branch} [{commit[:7]}]")
+    if args.init_protected_fibonacci:
+        commit = initialize_protected_fibonacci(motherboard)
+        print(f"Initialized protected-mode Fibonacci on origin/{args.branch} [{commit[:7]}]")
+    if args.load_raw is not None:
+        load_address = args.load_address if args.load_address is not None else 0x1000
+        entry_address = args.entry if args.entry is not None else load_address
+        if load_address >= RAM_CAPACITY_BYTES:
+            parser.error("load address must be inside guest RAM")
+        max_image_size = RAM_CAPACITY_BYTES - load_address
+        try:
+            with args.load_raw.open("rb") as image_file:
+                program = image_file.read(max_image_size + 1)
+        except OSError as exc:
+            parser.error(f"cannot read raw binary {args.load_raw}: {exc}")
+        if len(program) > max_image_size:
+            parser.error("raw binary does not fit in guest RAM at the selected load address")
+        try:
+            commit = initialize_raw_binary(
+                motherboard,
+                program,
+                load_address,
+                entry_address,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(f"Loaded raw binary at 0x{load_address:08X} on origin/{args.branch} [{commit[:7]}]")
 
     if args.steps == 0:
         return

@@ -1,4 +1,5 @@
 import os
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -8,11 +9,15 @@ from pc.hardware_profile import RAM_CAPACITY_BYTES
 from pc.run_ia32 import (
     CPU_CHIP,
     CPU_STATE_SIZE,
+    FIBONACCI_RESULT_ADDRESS,
+    FIBONACCI_STEP_COUNT,
     STATUS_HALTED,
     build_runner,
     decode_cpu_state,
     encode_cpu_state,
     initialize_demo,
+    initialize_protected_fibonacci,
+    initialize_raw_binary,
     run_batch,
     upgrade_cpu_state,
 )
@@ -103,6 +108,86 @@ class Ia32GitBusIntegrationTests(unittest.TestCase):
             self.assertEqual(committed_page[:4], b"\x78\x56\x34\x12")
             self.assertEqual(len(committed_page), 4096)
             self.assertEqual(RAM_CAPACITY_BYTES, 128 * 1024**2)
+
+    def test_runs_protected_mode_fibonacci_and_commits_results(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="git-ram-ia32-fibonacci-test-") as temp_dir:
+            root = Path(temp_dir)
+            motherboard = self.make_motherboard(root)
+            initialize_protected_fibonacci(motherboard)
+
+            output, commit_sha, cycles, status = run_batch(
+                motherboard,
+                self.runner_path,
+                step_limit=FIBONACCI_STEP_COUNT,
+                trace=True,
+            )
+
+            self.assertIn("LGDT", output)
+            self.assertIn("JMP far", output)
+            self.assertEqual((cycles, status), (FIBONACCI_STEP_COUNT, STATUS_HALTED))
+
+            committed_cpu = motherboard.git("show", f"{commit_sha}:{CPU_CHIP}")
+            self.assertEqual(struct.unpack_from("<I", committed_cpu, 56)[0] & 1, 1)
+            self.assertEqual(struct.unpack_from("<H", committed_cpu, 66)[0], 0x08)
+            self.assertEqual(struct.unpack_from("<H", committed_cpu, 78)[0], 0x10)
+            self.assertEqual(struct.unpack_from("<H", committed_cpu, 102)[0], 0x10)
+
+            committed_page = motherboard.git(
+                "show",
+                f"{commit_sha}:pc/ram/page-{0:016x}.bin",
+            )
+            fibonacci = struct.unpack_from(
+                "<10I",
+                committed_page,
+                FIBONACCI_RESULT_ADDRESS,
+            )
+            self.assertEqual(fibonacci, (0, 1, 1, 2, 3, 5, 8, 13, 21, 34))
+
+    def test_loads_raw_flat_binary_and_commits_execution(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="git-ram-ia32-raw-test-") as temp_dir:
+            root = Path(temp_dir)
+            motherboard = self.make_motherboard(root)
+            for invalid_program, load_address, entry_address in (
+                (b"", 0x1000, 0x1000),
+                (b"MZ\x00\x00", 0x1000, 0x1000),
+                (b"\x90", RAM_CAPACITY_BYTES, RAM_CAPACITY_BYTES),
+                (b"\x90", 0x1000, 0x1001),
+            ):
+                with self.subTest(load_address=load_address, entry_address=entry_address):
+                    with self.assertRaises(ValueError):
+                        initialize_raw_binary(
+                            motherboard,
+                            invalid_program,
+                            load_address,
+                            entry_address,
+                        )
+
+            program = bytes(
+                [
+                    0xB8, 0x2A, 0x00, 0x00, 0x00,       # MOV EAX, 42
+                    0xA3, 0x00, 0x03, 0x00, 0x00,       # MOV [0x300], EAX
+                    0xF4,                               # HLT
+                ]
+            )
+            initialize_raw_binary(motherboard, program, 0x1000, 0x1000)
+
+            output, commit_sha, cycles, status = run_batch(
+                motherboard,
+                self.runner_path,
+                step_limit=3,
+                trace=True,
+            )
+
+            self.assertIn("MOV r0, 0x0000002A", output)
+            self.assertEqual((cycles, status), (3, STATUS_HALTED))
+            committed_cpu = motherboard.git("show", f"{commit_sha}:{CPU_CHIP}")
+            self.assertEqual(decode_cpu_state(committed_cpu)[1], 0x100B)
+
+            committed_page = motherboard.git(
+                "show",
+                f"{commit_sha}:pc/ram/page-{0:016x}.bin",
+            )
+            self.assertEqual(committed_page[0x300:0x304], b"\x2A\x00\x00\x00")
 
 
 if __name__ == "__main__":
