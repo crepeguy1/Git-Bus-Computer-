@@ -1,0 +1,249 @@
+import argparse
+import mmap
+import os
+import struct
+import subprocess
+import tempfile
+from pathlib import Path
+
+from pc.hardware_profile import RAM_CAPACITY_BYTES
+from pc.sparse_device import GitSparseDevice
+from tools.bus import GitMotherboard
+
+CPU_LEGACY_STATE_SIZE = 56
+CPU_STATE_SIZE = 138
+CPU_STATE_PREFIX = struct.Struct("<10IQB7x")
+CPU_STATE_EXTENSION = struct.Struct("<IIH")
+CPU_SEGMENT = struct.Struct("<HIIBB")
+STATUS_RUNNING = 0
+STATUS_HALTED = 1
+STATUS_FAULT = 0xFF
+CPU_CHIP = "ia32-cpu.bin"
+RAM_DEVICE = "ram"
+DEFAULT_SEGMENTS = (
+    (0, 0, 0xFFFFFFFF, 0x9B, 0xC0),
+    (0, 0, 0xFFFFFFFF, 0x93, 0xC0),
+    (0, 0, 0xFFFFFFFF, 0x93, 0xC0),
+    (0, 0, 0xFFFFFFFF, 0x93, 0xC0),
+    (0, 0, 0xFFFFFFFF, 0x93, 0xC0),
+    (0, 0, 0xFFFFFFFF, 0x93, 0xC0),
+)
+
+
+def encode_cpu_state(
+    registers: tuple[int, ...],
+    eip: int,
+    eflags: int = 0x02,
+    cycles: int = 0,
+    status: int = STATUS_RUNNING,
+    cr0: int = 0x10,
+    gdtr_base: int = 0,
+    gdtr_limit: int = 0,
+    segments: tuple[tuple[int, int, int, int, int], ...] = DEFAULT_SEGMENTS,
+) -> bytes:
+    if len(registers) != 8:
+        raise ValueError("CPU state requires eight 32-bit general registers")
+    values = (*registers, eip, eflags)
+    if any(not 0 <= value < 1 << 32 for value in values):
+        raise ValueError("registers, EIP, and EFLAGS must fit in unsigned 32-bit integers")
+    if not 0 <= cycles < 1 << 64:
+        raise ValueError("cycle count must fit in an unsigned 64-bit integer")
+    if status not in (STATUS_RUNNING, STATUS_HALTED, STATUS_FAULT):
+        raise ValueError(f"invalid CPU status: {status}")
+    if not 0 <= cr0 < 1 << 32 or not 0 <= gdtr_base < 1 << 32:
+        raise ValueError("CR0 and GDTR base must fit in unsigned 32-bit integers")
+    if not 0 <= gdtr_limit < 1 << 16:
+        raise ValueError("GDTR limit must fit in an unsigned 16-bit integer")
+    if len(segments) != 6:
+        raise ValueError("CPU state requires six segment-cache entries")
+
+    extension = CPU_STATE_EXTENSION.pack(cr0, gdtr_base, gdtr_limit)
+    segment_state = b"".join(CPU_SEGMENT.pack(*segment) for segment in segments)
+    state = CPU_STATE_PREFIX.pack(*values, cycles, status) + extension + segment_state
+    if len(state) != CPU_STATE_SIZE:
+        raise AssertionError("incorrect IA-32 state encoding size")
+    return state
+
+
+def decode_cpu_state(state: bytes) -> tuple[tuple[int, ...], int, int, int, int]:
+    if len(state) not in (CPU_LEGACY_STATE_SIZE, CPU_STATE_SIZE):
+        raise ValueError(
+            f"{CPU_CHIP} must be exactly {CPU_LEGACY_STATE_SIZE} or {CPU_STATE_SIZE} bytes"
+        )
+    values = CPU_STATE_PREFIX.unpack(state[:CPU_LEGACY_STATE_SIZE])
+    return values[:8], values[8], values[9], values[10], values[11]
+
+
+def upgrade_cpu_state(state: bytes) -> bytes:
+    decode_cpu_state(state)
+    if len(state) == CPU_STATE_SIZE:
+        return state
+    legacy = CPU_STATE_PREFIX.unpack(state)
+    return encode_cpu_state(
+        legacy[:8],
+        eip=legacy[8],
+        eflags=legacy[9],
+        cycles=legacy[10],
+        status=legacy[11],
+    )
+
+
+def create_demo_machine() -> tuple[bytes, bytes]:
+    cpu_state = encode_cpu_state((0,) * 8, eip=0)
+    program = bytes(
+        [
+            0xB8, 0x78, 0x56, 0x34, 0x12,  # MOV EAX, 0x12345678
+            0xBB, 0x00, 0x10, 0x00, 0x00,  # MOV EBX, 0x1000
+            0x89, 0x03,                    # MOV [EBX], EAX
+            0xB8, 0x00, 0x00, 0x00, 0x00,  # MOV EAX, 0
+            0x8B, 0x03,                    # MOV EAX, [EBX]
+            0xF4,                          # HLT
+        ]
+    )
+    return cpu_state, program
+
+
+def build_runner(output_path: Path) -> None:
+    pc_dir = Path(__file__).resolve().parent
+    command = [
+        "gcc",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-I",
+        str(pc_dir),
+        str(pc_dir / "ia32_cpu.c"),
+        str(pc_dir / "ia32_runner.c"),
+        "-o",
+        str(output_path),
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=True)
+    except FileNotFoundError as exc:
+        raise RuntimeError("GCC is required to build the IA-32 runner") from exc
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"Could not build IA-32 runner:\n{exc.stderr}") from exc
+    if result.stderr:
+        print(result.stderr, end="")
+
+
+def initialize_demo(motherboard: GitMotherboard) -> str:
+    cpu_state, program = create_demo_machine()
+    ram = GitSparseDevice(motherboard, RAM_DEVICE, RAM_CAPACITY_BYTES)
+    ram.write(0, program)
+    commit = ram.commit(
+        "[IA32 BIOS] INITIALIZE flat-mode test program",
+        {CPU_CHIP: cpu_state},
+    )
+    if commit is None:
+        raise RuntimeError("Demo initialization produced no Git changes")
+    return commit
+
+
+def run_batch(
+    motherboard: GitMotherboard,
+    runner_path: Path,
+    step_limit: int,
+    trace: bool = False,
+) -> tuple[str, str, int, int]:
+    if step_limit < 1:
+        raise ValueError("step_limit must be at least one")
+
+    cpu_state = upgrade_cpu_state(bytes(motherboard.read_chip(CPU_CHIP)))
+    _, _, _, _, status = decode_cpu_state(cpu_state)
+    if status != STATUS_RUNNING:
+        raise ValueError(f"IA-32 CPU is not running (status=0x{status:02X})")
+
+    ram = GitSparseDevice(motherboard, RAM_DEVICE, RAM_CAPACITY_BYTES)
+    memory_image = ram.read_image()
+    with tempfile.TemporaryDirectory(prefix="git-ram-ia32-") as temp_dir:
+        cpu_path = Path(temp_dir) / CPU_CHIP
+        ram_path = Path(temp_dir) / "ram-image.bin"
+        cpu_path.write_bytes(cpu_state)
+        ram_path.write_bytes(memory_image)
+        del memory_image
+
+        command = [str(runner_path), str(cpu_path), str(ram_path), str(step_limit)]
+        if trace:
+            command.append("--trace")
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"IA-32 runner failed:\n{exc.stderr}") from exc
+
+        updated_cpu = cpu_path.read_bytes()
+        with open(ram_path, "rb") as ram_file:
+            with mmap.mmap(ram_file.fileno(), 0, access=mmap.ACCESS_READ) as updated_memory:
+                ram.update_from_image(updated_memory)
+
+    _, _, _, cycles, status = decode_cpu_state(updated_cpu)
+    message = (
+        f"[IA32 #{cycles:08d}] EXECUTE up to {step_limit} instructions "
+        f"status=0x{status:02X} -> {CPU_CHIP}, pc/ram pages"
+    )
+    commit = ram.commit(message, {CPU_CHIP: updated_cpu})
+    if commit is None:
+        raise RuntimeError("CPU batch produced no Git changes")
+    return result.stdout, commit, cycles, status
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Run the experimental 32-bit x86 subset on the Git bus."
+    )
+    parser.add_argument("--repo", default=".", help="Git checkout containing the bus remote")
+    parser.add_argument("--branch", default="hw-bus", help="Git bus branch")
+    parser.add_argument("--init-demo", action="store_true", help="Initialize the test program")
+    parser.add_argument("--steps", type=int, default=0, help="Maximum instructions to execute")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=100,
+        help="Instructions per Git snapshot",
+    )
+    parser.add_argument("--trace", action="store_true", help="Trace every executed instruction")
+    args = parser.parse_args()
+
+    if args.steps < 0:
+        parser.error("--steps cannot be negative")
+    if args.batch_size < 1:
+        parser.error("--batch-size must be at least one")
+    if args.steps == 0 and not args.init_demo:
+        parser.error("specify --steps, --init-demo, or both")
+
+    motherboard = GitMotherboard(repo_dir=os.path.abspath(args.repo), branch=args.branch)
+    if args.init_demo:
+        commit = initialize_demo(motherboard)
+        print(f"Initialized IA-32 demo on origin/{args.branch} [{commit[:7]}]")
+
+    if args.steps == 0:
+        return
+
+    with tempfile.TemporaryDirectory(prefix="git-ram-ia32-runner-") as runner_dir:
+        suffix = ".exe" if os.name == "nt" else ""
+        runner_path = Path(runner_dir) / f"ia32-runner{suffix}"
+        build_runner(runner_path)
+
+        remaining = args.steps
+        while remaining:
+            step_limit = min(remaining, args.batch_size)
+            output, commit, cycles, status = run_batch(
+                motherboard,
+                runner_path,
+                step_limit,
+                trace=args.trace,
+            )
+            if output:
+                print(output, end="")
+            print(f"Committed IA-32 snapshot at cycle {cycles} [{commit[:7]}]")
+            remaining -= step_limit
+            if status != STATUS_RUNNING:
+                state_name = "halted" if status == STATUS_HALTED else "faulted"
+                print(f"IA-32 execution {state_name}.")
+                break
+
+
+if __name__ == "__main__":
+    main()

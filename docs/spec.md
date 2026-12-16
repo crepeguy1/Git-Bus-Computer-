@@ -159,3 +159,28 @@ The separate x86 experiment stores its state on the same `hw-bus` branch without
 | `0x1C` | 8 B | Instruction count |
 | `0x24` | 1 B | Status: `0x00` running, `0x01` halted, `0xFF` fault |
 | `0x25`–`0x27` | 3 B | Reserved, zero |
+
+## 7. Experimental Halo PC Minimum Hardware Profile
+
+The target profile in `pc/hardware_profile.py` reflects the published minimum requirements for the 2003 Windows PC port of *Halo: Combat Evolved* (not the original Xbox build):
+
+| Component | Minimum target |
+| :--- | :--- |
+| CPU | 32-bit x86, Pentium II or AMD Athlon equivalent |
+| RAM | 128 MiB (`128 × 1024²` bytes) |
+| GPU | 3D accelerator with hardware transform and lighting (T&L), 32 MiB VRAM |
+| Graphics API | DirectX 8.1 |
+| Disk | 1.2 GB (1,200,000,000 bytes) |
+| Operating system | Windows 98 SE, ME, 2000, or XP |
+
+Source: [Halopedia — Halo: Combat Evolved (PC port), system requirements](https://www.halopedia.org/Halo:_Combat_Evolved_(PC_port)#System_requirements).
+
+`pc/sparse_device.py` provides Git-backed, 4 KiB sparse RAM and disk devices at the profile capacities. Pages are stored under `pc/ram/` and `pc/disk/`. Unwritten pages read as zero and are not materialized in Git. Dirty pages are committed together; the disk has a partial final page, and accesses beyond the exact byte capacity are rejected.
+
+The 32-bit subset is run on the Git bus by `pc/run_ia32.py`. It expands sparse RAM to a temporary 128 MiB image for execution, then commits the updated CPU state and only changed 4 KiB RAM pages together. Implemented operations include immediate and ModR/M `MOV`, 32-bit `ADD`/`SUB`/`XOR`/`CMP`/`TEST`, `LEA`, immediate arithmetic groups, `INC`/`DEC`, stack operations, `CALL`/`RET`, short/near conditional jumps, `LGDT`, `MOV` to/from CR0, `MOV` to data segment registers, and immediate far jumps. A minimal protected-mode transition is supported: load a GDT, set CR0.PE, far-jump to a present 32-bit ring-0 code descriptor, and load ring-0 data/stack descriptors. Segment bases and limits are checked for instruction fetches, memory operands, and stack accesses.
+
+This is not a complete protected-mode CPU. Only the GDT and ring 0 are supported; LDTs, privilege changes, 16-bit protected-mode segments, paging, interrupts/exceptions, IDT/TSS, BIOS, and operating-system boot are not implemented. Enabling CR0.PG faults explicitly. The older `pc/x86_cpu.c` remains a separate 16-bit prototype; the original bus machine remains 8-bit with 4 KiB RAM and a 64 KiB disk. The T&L-capable GPU and DirectX compatibility are not implemented, and no Halo executable is being run.
+
+The new 32-bit core's `ia32-cpu.bin` state format is 138 bytes. Its original 56-byte prefix retains eight little-endian 32-bit general registers, `EIP`, `EFLAGS`, instruction count, and status; the extension stores CR0, GDTR, and six 12-byte segment caches. Existing 56-byte CPU states are accepted and expanded with reset segment state on the first runner execution. This milestone enables a small protected-mode transition, but does not make the machine capable of booting an operating system.
+
+Sparse capacity is not the same as free space: only allocated pages consume Git object storage, but filling the entire virtual disk would still mean storing 1.2 GB in Git, which may exceed ordinary GitHub repository limits or quotas.

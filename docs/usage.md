@@ -6,7 +6,7 @@ This guide covers the current Git-backed 8-bit computer, its sprite demos, the b
 
 The `hw-bus` Git branch is the shared hardware bus. The original machine stores its CPU, RAM, display, disk, and input state in `cpu.bin`, `ram.bin`, `vram.bin`, `disk.bin`, and `io.bin`. The CPU process commits machine updates to the bus; the keyboard process writes key presses; and the browser reads the display state.
 
-The separate x86 experiment also stores its state on `hw-bus`, in `pc-cpu.bin` and `pc-ram.bin`. It is only a small real-mode instruction prototype, not a PC that can boot Windows or play commercial games.
+The separate x86 experiment also stores its state on `hw-bus`, in `pc-cpu.bin` and `pc-ram.bin`. It is a small 16-bit prototype, not a PC that can boot Windows or play commercial games. A separate 32-bit x86 subset runs through the Git bus with `ia32-cpu.bin` and sparse 128 MiB RAM pages. It supports a minimal GDT-based protected-mode transition and common register/memory operations, but not paging, interrupts, BIOS/OS boot, or a GPU. Neither path can currently load or play PC games. See [the hardware specification](spec.md).
 
 ## Requirements
 
@@ -153,6 +153,23 @@ python -m pc.run --steps 100 --batch-size 2
 
 Use `--batch-size 1 --trace` to commit and print each instruction separately. Do not run this prototype at the same time as another process that modifies the same bus state.
 
+## Run the 32-bit Git-bus CPU test
+
+This is a separate flat-address CPU subset, not a bootable PC or a Halo launcher. It writes only the `ia32-cpu.bin` state and RAM pages under `pc/` on `origin/hw-bus`; it does not reset the original 8-bit hardware chips. The CPU and modified RAM pages are committed atomically. Use a test remote first if you do not want to change your configured hardware branch:
+
+```powershell
+python -m pc.run_ia32 --init-demo
+python -m pc.run_ia32 --steps 6 --batch-size 6 --trace
+```
+
+The demo uses ModR/M register and memory addressing, then writes and reads back `78 56 34 12` at guest RAM address `0x1000` before halting. To read it back from the bus:
+
+```powershell
+python -c "from pc.hardware_profile import RAM_CAPACITY_BYTES; from pc.sparse_device import GitSparseDevice; from tools.bus import GitMotherboard; print(GitSparseDevice(GitMotherboard(), 'ram', RAM_CAPACITY_BYTES).read(0x1000, 4).hex(' '))"
+```
+
+Expected output: `78 56 34 12`. Each batch temporarily materializes the guest's 128 MiB RAM image locally; only changed 4 KiB pages are added to Git.
+
 ## Tests
 
 From the repository root:
@@ -163,6 +180,10 @@ $testExe = Join-Path $env:TEMP "git-ram-x86-tests.exe"
 gcc -std=c11 -Wall -Wextra -Werror pc\x86_cpu.c tests\x86_cpu_test.c -o $testExe
 if ($LASTEXITCODE -eq 0) { & $testExe }
 Remove-Item $testExe -ErrorAction SilentlyContinue
+$ia32TestExe = Join-Path $env:TEMP "git-ram-ia32-tests.exe"
+gcc -std=c11 -Wall -Wextra -Werror pc\ia32_cpu.c tests\ia32_cpu_test.c -o $ia32TestExe
+if ($LASTEXITCODE -eq 0) { & $ia32TestExe }
+Remove-Item $ia32TestExe -ErrorAction SilentlyContinue
 ```
 
 The Python integration tests use a temporary local bare Git remote; they do not push test data to GitHub.

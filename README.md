@@ -140,6 +140,10 @@ The x86 experiment is integrated with the same `hw-bus` branch, independently of
 
 The current core only implements a small 16-bit real-mode instruction subset. It does not yet provide PC devices, firmware, an operating system, protected/long mode, or game compatibility.
 
+### Experimental Halo PC Minimum Hardware Profile
+
+`pc/hardware_profile.py` records the minimum target for the 2003 Windows PC release of Halo: 32-bit x86 (Pentium II/Athlon class), 128 MiB RAM, 1.2 GB disk, and a 32 MiB T&L-capable DirectX 8.1-era GPU. `pc/sparse_device.py` provides sparse Git-backed RAM and disk at those capacities. A separate [32-bit x86 CPU prototype](pc/ia32_cpu.c) now supports a minimal GDT-based protected-mode transition alongside common register, memory, branch, and stack operations. It is not a compatible PC emulator: paging, interrupts, most x86 instructions, BIOS, the required operating system, and GPU are still missing. See the [hardware specification](docs/spec.md) for details.
+
 The demo commands below write to `origin/hw-bus`. Run them only when that remote branch is the one you intend to change:
 ```bash
 # Explicitly initialize/reset the x86 demo machine at the BIOS reset vector.
