@@ -6,8 +6,8 @@ start:
     LDI R1, 12              ; Y = 12 (center of 32px screen)
 
     ; Load 16-bit address of `smiley` label into R6 (lo) and R7 (hi)
-    LDI R6, 0x18            ; Low byte of smiley address (0x0218)
-    LDI R7, 0x02            ; High byte of smiley address
+    LDI R6, LOW(smiley)
+    LDI R7, HIGH(smiley)
 
     DRAW R0, R1, 8          ; Blit 8-row sprite into vram.bin
     HALT                    ; Stop CPU cleanly

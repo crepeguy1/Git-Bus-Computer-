@@ -1,0 +1,177 @@
+# Git-RAM Usage Guide
+
+This guide covers the current Git-backed 8-bit computer, its sprite demos, the browser monitor, and the experimental x86 prototype. Commands are written for Windows PowerShell and should be run from the repository root unless stated otherwise.
+
+## What the project does
+
+The `hw-bus` Git branch is the shared hardware bus. The original machine stores its CPU, RAM, display, disk, and input state in `cpu.bin`, `ram.bin`, `vram.bin`, `disk.bin`, and `io.bin`. The CPU process commits machine updates to the bus; the keyboard process writes key presses; and the browser reads the display state.
+
+The separate x86 experiment also stores its state on `hw-bus`, in `pc-cpu.bin` and `pc-ram.bin`. It is only a small real-mode instruction prototype, not a PC that can boot Windows or play commercial games.
+
+## Requirements
+
+- Git, configured with a remote named `origin` and write access to the repository's `hw-bus` branch.
+- Python 3.10 or later.
+- Rust and Cargo.
+- A C compiler. On Windows, the Rust `cc` build dependency may need Visual Studio Build Tools with the **Desktop development with C++** workload, MSVC linker (`link.exe`), and Windows SDK.
+- A browser with internet access to read public files from `raw.githubusercontent.com`.
+
+The first Git operation may open Git Credential Manager. Select the GitHub account that has write access to this repository. Do not enter credentials into the source files or command line.
+
+## Run the interactive sprite demo
+
+### One-command Windows setup
+
+From File Explorer, double-click `start_git_ram.bat`, or run it from PowerShell:
+
+```powershell
+.\start_git_ram.bat
+```
+
+The script asks for confirmation because power-on erases the current hardware images and disk contents on `origin/hw-bus`. After confirmation it powers on the bus, flashes `move_sprite.asm`, opens separate CPU, keyboard, and web-server terminals, and opens the GPU page with live updates enabled. Focus the keyboard terminal and press **W/A/S/D**. Stop each component with **Ctrl+C** in its own terminal. If a step fails, the script stops before opening the remaining components; any bus writes already completed remain committed.
+
+### Manual setup
+
+### 1. Stop other bus writers
+
+Stop any running CPU, keyboard, raycaster, or DMA processes with **Ctrl+C** before resetting or flashing the machine. Only one CPU should run against this bus at a time.
+
+### 2. Power on the bus
+
+From the repository root:
+
+```powershell
+python tools\power_on.py
+```
+
+**This resets all five original hardware images** on `origin/hw-bus`, including the disk and framebuffer. It also erases any program currently in RAM. Use it for a fresh start, not as a routine refresh.
+
+### 3. Assemble and flash the movement program
+
+```powershell
+python tools\asm.py programs\move_sprite.asm --flash
+```
+
+This compiles the assembly program and writes it to `ram.bin` at `0x0200`, then resets the original CPU's program counter and run status. The program draws a sprite and waits for input.
+
+For a one-time static image instead, flash `programs\hello_sprite.asm`.
+
+### 4. Start the CPU
+
+Open a terminal at the repository root and change into `bus` before running Cargo. The Rust bus resolves the repository root relative to this working directory.
+
+```powershell
+Set-Location .\bus
+cargo run -- --batch-cycles 64
+```
+
+This fetches the latest `hw-bus` state and commits one snapshot per batch of 64 instructions. Use `--batch-cycles 1` for one commit per instruction; this creates many more remote Git operations. Keep this terminal open while the CPU is running.
+
+### 5. Start the keyboard
+
+Open another PowerShell terminal at the repository root:
+
+```powershell
+python io\keyboard.py
+```
+
+Focus this terminal and press **W**, **A**, **S**, or **D**. The controller sends one key event per press; it does not provide key-repeat while a key is held. Press **Q** to stop the keyboard controller.
+
+## Run a computational program
+
+`programs/fibonacci.asm` is a non-graphics test of the custom computer. It loops through ten iterations, performs 8-bit arithmetic, and stores the first ten Fibonacci numbers into RAM at `0x0300` through `0x0309`.
+
+Stop the CPU if it is already running. If the `hw-bus` hardware has not been initialized, power it on first from the repository root:
+
+```powershell
+python tools\power_on.py
+```
+
+Power-on resets all five original hardware images and erases the virtual disk. Then, from the repository root, assemble and flash the program:
+
+```powershell
+python tools\asm.py programs\fibonacci.asm --flash
+```
+
+In a terminal whose working directory is `bus`, run the CPU:
+
+```powershell
+cargo run -- --batch-cycles 64
+```
+
+When it halts, read the results from the Git-backed RAM image:
+
+```powershell
+python -c "from tools.bus import GitMotherboard; ram = GitMotherboard().read_chip('ram.bin'); print(list(ram[0x300:0x30A]))"
+```
+
+Expected output:
+
+```text
+[0, 1, 1, 2, 3, 5, 8, 13, 21, 34]
+```
+
+This proves the assembler, CPU control flow and arithmetic, indirect memory writes, and Git-backed RAM work together for a complete program. It is still a small 8-bit custom computer; it does not run binaries built for PC operating systems.
+
+### 6. Open the GPU monitor
+
+Open a third terminal at the repository root and serve the GPU files:
+
+```powershell
+python -m http.server 5500 --directory gpu
+```
+
+Then open `http://localhost:5500` in a browser. Click **LIVE** to poll the latest `vram.bin` and `cpu.bin` from the public `hw-bus` branch. Keep the CPU and keyboard running. Stop the web server with **Ctrl+C**.
+
+The browser fetches public raw files from GitHub; the local web server only hosts the page. A GitHub API rate limit can prevent commit-history browsing while live branch display continues to work. If the screen appears stale, hard-refresh with **Ctrl+F5**, then toggle **LIVE** off and on.
+
+Selecting a historical frame with the slider, **Prev/Next**, or a history entry pauses LIVE so the selected frame stays on screen. Click **LIVE** again to return to the current branch state.
+
+## Run the raycaster demo
+
+The raycaster is a separate Python program that writes the 64×32 framebuffer directly. Do **not** run the original CPU at the same time because both would write `vram.bin`.
+
+With the bus initialized and no other CPU or raycaster running, open separate terminals at the repository root:
+
+```powershell
+python io\keyboard.py
+python tools\doom.py
+```
+
+Use the keyboard terminal for **W/S** to move and **A/D** to turn. View its output using the GPU monitor steps above. The original Doom executable is not supported.
+
+## Experimental x86 PC prototype
+
+This separate prototype stores `pc-cpu.bin` and `pc-ram.bin` on `hw-bus`. Its current instruction set is intentionally small; it does not yet include PC devices, a complete firmware/BIOS, an operating system, or game support.
+
+The following commands **write commits to `origin/hw-bus`** and initialize/reset the x86 demo images:
+
+```powershell
+python -m pc.run --init-demo
+python -m pc.run --steps 100 --batch-size 2
+```
+
+Use `--batch-size 1 --trace` to commit and print each instruction separately. Do not run this prototype at the same time as another process that modifies the same bus state.
+
+## Tests
+
+From the repository root:
+
+```powershell
+python -m unittest discover -s tests -v
+$testExe = Join-Path $env:TEMP "git-ram-x86-tests.exe"
+gcc -std=c11 -Wall -Wextra -Werror pc\x86_cpu.c tests\x86_cpu_test.c -o $testExe
+if ($LASTEXITCODE -eq 0) { & $testExe }
+Remove-Item $testExe -ErrorAction SilentlyContinue
+```
+
+The Python integration tests use a temporary local bare Git remote; they do not push test data to GitHub.
+
+## Troubleshooting
+
+- **A GitHub account selector appears:** choose the signed-in account that has write access to this repository and continue. Authentication is needed because hardware updates are pushed to `origin`.
+- **Cargo says `link.exe` is missing:** install Visual Studio Build Tools with the C++ desktop workload and Windows SDK, then open a fresh terminal and rerun the Cargo command.
+- **The CPU keeps printing only NOP:** it is executing blank or unflashed RAM. Stop the CPU, flash a program, then start the CPU again.
+- **Keyboard presses have no effect:** check that the keyboard controller is running, its terminal has focus, and the CPU terminal is advancing cycles. Confirm that the program in RAM is `move_sprite.asm`.
+- **The screen is blank or stale:** make sure the GPU page is showing the same repository and `hw-bus` branch, click **LIVE**, and hard-refresh with **Ctrl+F5**. The framebuffer must be nonzero for visible pixels.
+- **Do not run `power_on.py` to fix a display refresh:** it resets the hardware images. Use the GPU's **LIVE** control instead.

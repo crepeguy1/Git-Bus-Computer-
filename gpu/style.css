@@ -62,7 +62,7 @@ main {
   width: 100%;
   max-width: 1040px;
   display: grid;
-  grid-template-columns: 1.4fr 1fr;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
   gap: 18px;
 }
 
@@ -76,6 +76,7 @@ main {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
 }
 
 .card-header {
@@ -129,11 +130,36 @@ input[type="range"] { flex: 1; padding: 0; accent-color: var(--accent); }
   justify-content: space-between;
   gap: 8px;
 }
+.commit-msg {
+  color: var(--phosphor);
 
-.commit-msg { color: var(--phosphor); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.commit-sha { color: var(--muted); flex-shrink: 0; }
+  /* Allow wrapping */
+  white-space: normal;
 
-.reg-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  /* Allow scrolling if content overflows horizontally */
+  overflow-x: auto;
+
+  /* Optional: hide vertical overflow */
+  overflow-y: hidden;
+
+  /* Optional: prevent breaking words mid-character */
+  word-break: break-word;
+
+  /* Optional: add ellipsis only if you want single-line truncation */
+  /* text-overflow: ellipsis; */
+}
+
+.commit-sha {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.reg-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
 .reg-box {
   background: #0d1117;
   border: 1px solid var(--border);
@@ -152,7 +178,14 @@ input[type="range"] { flex: 1; padding: 0; accent-color: var(--accent); }
 .status-halt { background: rgba(51, 255, 102, 0.15); color: #33ff66; }
 .status-fault { background: rgba(248, 113, 113, 0.15); color: #f87171; }
 
-.history-list { max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.history-list {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
 .history-item {
   background: #0d1117;
   border: 1px solid transparent;

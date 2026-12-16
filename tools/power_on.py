@@ -1,8 +1,12 @@
 import os
 import struct
 import subprocess
+import sys
 import tempfile
-from bus import CHIP_SIZES, GitMotherboard
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools.bus import CHIP_SIZES, GitMotherboard
 
 # Built-in 4x5 BIOS hex font sprites (0-F), 5 bytes each -> 80 bytes at RAM 0x0000..0x004F
 BIOS_FONT = bytes([

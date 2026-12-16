@@ -130,6 +130,29 @@ impl GitBus {
     }
 }
 
+fn batch_cycles() -> Result<usize, String> {
+    let mut args = env::args().skip(1);
+    let mut batch = 64usize;
+
+    while let Some(arg) = args.next() {
+        if arg == "--batch-cycles" {
+            let value = args
+                .next()
+                .ok_or_else(|| "--batch-cycles requires a positive integer".to_string())?;
+            batch = value
+                .parse::<usize>()
+                .map_err(|_| "--batch-cycles requires a positive integer".to_string())?;
+            if batch == 0 {
+                return Err("--batch-cycles must be at least 1".to_string());
+            }
+        } else {
+            return Err(format!("Unknown argument: {arg}"));
+        }
+    }
+
+    Ok(batch)
+}
+
 fn render_vram_ascii(vram: &[u8]) {
     println!("\n┌────────────────────────────────────────────────────────────────┐");
     for y in 0..32 {
@@ -151,15 +174,18 @@ fn render_vram_ascii(vram: &[u8]) {
 fn main() -> Result<(), String> {
     let repo_dir = if Path::new("SPEC.md").exists() { "." } else { ".." };
     let bus = GitBus::new(repo_dir, "hw-bus");
+    let batch_limit = batch_cycles()?;
 
-    println!("Connecting to Git motherboard (origin/hw-bus)...");
+    println!(
+        "Connecting to Git motherboard (origin/hw-bus), committing every {batch_limit} instruction(s)..."
+    );
     bus.fetch()?;
     let mut cpu = bus.read_chip("cpu.bin", 16)?;
     let mut ram = bus.read_chip("ram.bin", 4096)?;
     let mut vram = bus.read_chip("vram.bin", 256)?;
 
     loop {
-        // Refresh io.bin each cycle in case keyboard or disk DMA updated it
+        // Poll external devices once per batch rather than authenticating on every CPU cycle.
         bus.fetch()?;
         let mut io = bus.read_chip("io.bin", 16)?;
 
@@ -180,47 +206,77 @@ fn main() -> Result<(), String> {
             break;
         }
 
-        let mut trace_buf = [0i8; 128];
-        let dirty = unsafe {
-            cpu_step(
-                cpu.as_mut_ptr(),
-                ram.as_mut_ptr(),
-                vram.as_mut_ptr(),
-                io.as_mut_ptr(),
-                trace_buf.as_mut_ptr(),
-                trace_buf.len() as u32,
-            )
-        };
-
-        let trace = unsafe { std::ffi::CStr::from_ptr(trace_buf.as_ptr()) }
-            .to_string_lossy()
-            .to_string();
-        let cycles = u16::from_le_bytes([cpu[0x0E], cpu[0x0F]]);
-
-        let mut updates: Vec<(&str, &[u8])> = Vec::new();
+        let mut dirty_batch = 0;
+        let mut traces = Vec::new();
         let mut changed_names: Vec<&str> = Vec::new();
+        let first_cycle = u16::from_le_bytes([cpu[0x0E], cpu[0x0F]]);
 
-        if (dirty & DIRTY_CPU) != 0 {
+        for _ in 0..batch_limit {
+            if cpu[0x05] != 0x00 {
+                break;
+            }
+
+            let mut trace_buf = [0i8; 128];
+            let dirty = unsafe {
+                cpu_step(
+                    cpu.as_mut_ptr(),
+                    ram.as_mut_ptr(),
+                    vram.as_mut_ptr(),
+                    io.as_mut_ptr(),
+                    trace_buf.as_mut_ptr(),
+                    trace_buf.len() as u32,
+                )
+            };
+            dirty_batch |= dirty;
+
+            let trace = unsafe { std::ffi::CStr::from_ptr(trace_buf.as_ptr()) }
+                .to_string_lossy()
+                .to_string();
+            traces.push(trace);
+
+            if dirty & DIRTY_RAM != 0 && !changed_names.contains(&"ram.bin") {
+                changed_names.push("ram.bin");
+            }
+            if dirty & DIRTY_VRAM != 0 && !changed_names.contains(&"vram.bin") {
+                changed_names.push("vram.bin");
+            }
+            if dirty & DIRTY_IO != 0 && !changed_names.contains(&"io.bin") {
+                changed_names.push("io.bin");
+            }
+
+            // DMA needs the external disk controller to observe the request before execution continues.
+            if io[0x06] == 0x01 || cpu[0x05] == 0xFF {
+                break;
+            }
+        }
+
+        if dirty_batch == 0 {
+            continue;
+        }
+
+        let cycles = u16::from_le_bytes([cpu[0x0E], cpu[0x0F]]);
+        let completed = cycles.wrapping_sub(first_cycle);
+        let mut updates: Vec<(&str, &[u8])> = Vec::new();
+
+        if (dirty_batch & DIRTY_CPU) != 0 {
             updates.push(("cpu.bin", &cpu));
             changed_names.push("cpu.bin");
         }
-        if (dirty & DIRTY_RAM) != 0 {
+        if (dirty_batch & DIRTY_RAM) != 0 {
             updates.push(("ram.bin", &ram));
-            changed_names.push("ram.bin");
         }
-        if (dirty & DIRTY_VRAM) != 0 {
+        if (dirty_batch & DIRTY_VRAM) != 0 {
             updates.push(("vram.bin", &vram));
-            changed_names.push("vram.bin");
         }
-        if (dirty & DIRTY_IO) != 0 {
+        if (dirty_batch & DIRTY_IO) != 0 {
             updates.push(("io.bin", &io));
-            changed_names.push("io.bin");
         }
 
         let msg = format!(
-            "[CPU  #{:04}] {} -> {}",
+            "[CPU  #{:04}] BATCH {} instruction(s): {} -> {}",
             cycles,
-            trace,
+            completed,
+            traces.join(" | "),
             changed_names.join(", ")
         );
         let sha = bus.commit_chips(&updates, &msg)?;

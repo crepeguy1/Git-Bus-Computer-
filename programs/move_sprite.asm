@@ -6,8 +6,8 @@ start:
     LDI R0, 28              ; X = 28
     LDI R1, 12              ; Y = 12
     LDI R3, 2               ; Movement step = 2 pixels
-    LDI R6, 0x70            ; Low byte of `smiley` label (0x0270)
-    LDI R7, 0x02            ; High byte of `smiley` label
+    LDI R6, LOW(smiley)
+    LDI R7, HIGH(smiley)
     DRAW R0, R1, 8          ; Initial draw
 
 loop:
@@ -58,6 +58,6 @@ redraw:
     DRAW R0, R1, 8          ; Draw sprite at new (R0, R1)
     JMP loop
 
-; Pad to fixed address 0x0270 (28 instructions * 4 bytes = 112 bytes = 0x70)
+; Sprite data follows the assembled instructions.
 smiley:
     .db 0x3C, 0x42, 0xA5, 0x81, 0xA5, 0x99, 0x42, 0x3C

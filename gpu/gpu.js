@@ -18,6 +18,7 @@ const nextBtn = document.getElementById("nextBtn");
 let commits = [];
 let selectedIdx = 0;
 let liveTimer = null;
+let viewRequestId = 0;
 let lastVram = new Uint8Array(256);
 
 function renderVRAM(vram) {
@@ -107,6 +108,7 @@ async function fetchRawChip(repo, ref, filename) {
 
 async function loadCommitState(idx) {
   if (!commits.length) return;
+  const requestId = ++viewRequestId;
   selectedIdx = Math.max(0, Math.min(commits.length - 1, idx));
   commitSlider.value = selectedIdx;
 
@@ -125,14 +127,44 @@ async function loadCommitState(idx) {
       fetchRawChip(repo, c.sha, "vram.bin"),
       fetchRawChip(repo, c.sha, "cpu.bin"),
     ]);
+    if (requestId !== viewRequestId) return;
     renderVRAM(vram);
     renderCPU(cpu);
   } catch (err) {
-    document.getElementById("commitMsg").textContent = err.message;
+    if (requestId === viewRequestId) {
+      document.getElementById("commitMsg").textContent = err.message;
+    }
   }
 }
 
+async function loadLiveBranchState(onlyIfLive = false) {
+  const requestId = ++viewRequestId;
+  const repo = repoInput.value.trim();
+  const branch = branchInput.value.trim();
+  const branchRef = branch.startsWith("refs/") ? branch : "refs/heads/" + branch;
+  const [vram, cpu] = await Promise.all([
+    fetchRawChip(repo, branchRef, "vram.bin"),
+    fetchRawChip(repo, branchRef, "cpu.bin"),
+  ]);
+  if (requestId !== viewRequestId || (onlyIfLive && !liveTimer)) return;
+  renderVRAM(vram);
+  renderCPU(cpu);
+  document.getElementById("frameInfo").textContent = "Live branch state";
+  document.getElementById("commitMsg").textContent = "Showing latest branch state";
+  document.getElementById("commitSha").textContent = "LIVE";
+}
+
+function pauseLiveUpdates() {
+  viewRequestId++;
+  if (!liveTimer) return;
+  clearInterval(liveTimer);
+  liveTimer = null;
+  liveBtn.textContent = "● LIVE: OFF";
+  liveBtn.classList.remove("active");
+}
+
 async function syncHistory(jumpToLatest = true) {
+  const requestId = viewRequestId;
   const repo = repoInput.value.trim();
   const branch = branchInput.value.trim();
   try {
@@ -142,6 +174,7 @@ async function syncHistory(jumpToLatest = true) {
 
     if (!res.ok) throw new Error("GitHub API error (" + res.status + ")");
     const data = await res.json();
+    if (requestId !== viewRequestId) return;
 
     const valid = data.filter((c) => !c.commit.message.includes("#0000"));
     commits = valid.reverse();
@@ -168,21 +201,46 @@ async function syncHistory(jumpToLatest = true) {
 
       item.appendChild(titleSpan);
       item.appendChild(shaSpan);
-      item.addEventListener("click", () => loadCommitState(actualIdx));
+      item.addEventListener("click", () => {
+        pauseLiveUpdates();
+        loadCommitState(actualIdx);
+      });
       listEl.appendChild(item);
     }
 
     if (commits.length > 0) {
       await loadCommitState(jumpToLatest ? commits.length - 1 : selectedIdx);
+    } else {
+      await loadLiveBranchState();
     }
   } catch (err) {
-    document.getElementById("commitMsg").textContent = err.message;
+    if (requestId !== viewRequestId) return;
+    if (err.message.includes("GitHub API error (403)")) {
+      document.getElementById("commitCount").textContent = "History API rate-limited";
+      document.getElementById("historyList").innerHTML = "";
+      try {
+        await loadLiveBranchState();
+      } catch (liveErr) {
+        document.getElementById("commitMsg").textContent = liveErr.message;
+      }
+    } else {
+      document.getElementById("commitMsg").textContent = err.message;
+    }
   }
 }
 
-commitSlider.addEventListener("input", (e) => loadCommitState(Number(e.target.value)));
-prevBtn.addEventListener("click", () => loadCommitState(selectedIdx - 1));
-nextBtn.addEventListener("click", () => loadCommitState(selectedIdx + 1));
+commitSlider.addEventListener("input", (e) => {
+  pauseLiveUpdates();
+  loadCommitState(Number(e.target.value));
+});
+prevBtn.addEventListener("click", () => {
+  pauseLiveUpdates();
+  loadCommitState(selectedIdx - 1);
+});
+nextBtn.addEventListener("click", () => {
+  pauseLiveUpdates();
+  loadCommitState(selectedIdx + 1);
+});
 refreshBtn.addEventListener("click", () => syncHistory(true));
 themeSelect.addEventListener("change", () => renderVRAM(lastVram));
 
@@ -195,9 +253,19 @@ liveBtn.addEventListener("click", () => {
   } else {
     liveBtn.textContent = "● LIVE: ON (3s)";
     liveBtn.classList.add("active");
-    syncHistory(true);
-    liveTimer = setInterval(() => syncHistory(true), 3000);
+    liveTimer = setInterval(() => {
+      loadLiveBranchState(true).catch((err) => {
+        document.getElementById("commitMsg").textContent = err.message;
+      });
+    }, 3000);
+    loadLiveBranchState(true).catch((err) => {
+      document.getElementById("commitMsg").textContent = err.message;
+    });
   }
 });
+
+if (new URLSearchParams(window.location.search).get("live") === "1") {
+  liveBtn.click();
+}
 
 syncHistory(true);

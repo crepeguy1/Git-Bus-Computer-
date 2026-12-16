@@ -1,7 +1,10 @@
 import re
 import struct
 import sys
-from bus import GitMotherboard
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools.bus import GitMotherboard
 
 REG_MAP = {f"R{i}": i for i in range(8)}
 
@@ -55,6 +58,16 @@ def assemble(source: str, base_addr: int = 0x0200) -> bytes:
         t = token.strip()
         return labels[t] if t in labels else parse_int(t)
 
+    def resolve_byte(token: str) -> int:
+        match = re.fullmatch(r"(LOW|HIGH)\(([A-Za-z_][A-Za-z0-9_]*)\)", token.strip(), re.IGNORECASE)
+        if match:
+            label = match.group(2)
+            if label not in labels:
+                raise ValueError(f"Unknown label '{label}'")
+            address = labels[label]
+            return address & 0xFF if match.group(1).upper() == "LOW" else (address >> 8) & 0xFF
+        return parse_int(token) & 0xFF
+
     # Pass 2: encode machine code
     output = bytearray()
     for line_no, mnemonic, ops in parsed_lines:
@@ -67,7 +80,7 @@ def assemble(source: str, base_addr: int = 0x0200) -> bytes:
             elif mnemonic == "HALT":
                 output.extend(b"\x01\x00\x00\x00")
             elif mnemonic == "LDI":
-                output.extend(bytes([0x02, parse_reg(ops[0]), parse_int(ops[1]) & 0xFF, 0x00]))
+                output.extend(bytes([0x02, parse_reg(ops[0]), resolve_byte(ops[1]), 0x00]))
             elif mnemonic == "MOV":
                 output.extend(bytes([0x03, parse_reg(ops[0]), parse_reg(ops[1]), 0x00]))
             elif mnemonic == "LOAD":

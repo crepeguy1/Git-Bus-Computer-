@@ -2,8 +2,8 @@ import os
 import sys
 
 # Allow importing GitMotherboard from ../tools
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tools")))
-from bus import GitMotherboard
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from tools.bus import GitMotherboard
 
 if os.name == "nt":
     import msvcrt

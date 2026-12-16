@@ -69,6 +69,7 @@ git-ram/
 ├── io/                   # Terminal keyboard interrupt controller
 │   └── keyboard.py
 ├── programs/             # Custom assembly programs
+│   ├── fibonacci.asm     # Computes ten Fibonacci numbers into RAM
 │   ├── hello_sprite.asm  # Renders an 8×8 smiley sprite and halts
 │   └── move_sprite.asm   # Interactive WASD-controlled sprite loop
 └── tools/                # Git plumbing driver, cold-boot BIOS, and two-pass assembler
@@ -80,6 +81,10 @@ git-ram/
 ---
 
 ## Quick Start
+
+For the full Windows-first setup, controls, troubleshooting, and x86 prototype instructions, see the [Git-RAM Usage Guide](docs/usage.md).
+
+On Windows, run [`start_git_ram.bat`](start_git_ram.bat) to reset the bus, flash the interactive sprite demo, and open the CPU, keyboard, and live GPU in separate windows. The script asks before resetting the hardware images.
 
 ### Prerequisites
 * **Git** (configured with push access to your remote repository)
@@ -101,8 +106,8 @@ python tools/asm.py programs/move_sprite.asm --flash
 ### 3. Boot the C/Rust CPU & Peripherals
 Open terminals for each hardware component:
 ```bash
-# Terminal 1: Start the C CPU + Rust Git-Bus controller
-cd bus && cargo run
+# Terminal 1: Start the C CPU + Rust Git-Bus controller (64 instructions per Git push)
+cd bus && cargo run -- --batch-cycles 64
 
 # Terminal 2: Start the Keyboard I/O controller (press W, A, S, D to move the sprite)
 python io/keyboard.py
@@ -110,11 +115,53 @@ python io/keyboard.py
 # Terminal 3 (optional): Start the DMA Storage controller
 python disk/dma_controller.py
 ```
+The bus commits one Git snapshot per batch by default to avoid pushing/authenticating on every CPU instruction. For cycle-by-cycle Git history, run `cargo run -- --batch-cycles 1`; this intentionally produces a remote push for every instruction.
 
 ### 4. Open the Live CRT Monitor (`gpu/index.html`)
 Open `gpu/index.html` in any browser (or host `/gpu` via **GitHub Pages**):
 * Toggle **`● LIVE: ON (3s)`** to watch the screen update in real time as commits land on `hw-bus`.
 * Use the **Time-Travel Slider** (`◀ Prev` / `Next ▶`) to scrub backward and forward through every commit in `hw-bus` and inspect the CPU registers (`PC`, `SP`, `FLAGS`, `R0`–`R7`) at any cycle.
+* Live polling reads the current chip files directly from the branch; commit-history browsing uses GitHub's unauthenticated API quota and may be limited independently.
+
+### Doom-inspired Raycaster
+
+The original Doom executable is not compatible with this 8-bit, 4 KB-RAM virtual computer. To demonstrate a first-person game on its existing 64×32 display, a small Python raycaster writes frames to `vram.bin` through the Git bus. It uses a custom maze and no Doom assets.
+
+After powering on the `hw-bus` branch, start the keyboard and raycaster in separate terminals:
+```bash
+python io/keyboard.py
+python tools/doom.py
+```
+Use **W/S** to move and **A/D** to turn. View the output with `gpu/index.html`. Do not run the regular CPU at the same time; both would write `vram.bin`. The Git-backed frame rate will be slow.
+
+### Experimental Git-Bus x86 PC Core
+
+The x86 experiment is integrated with the same `hw-bus` branch, independently of the original 8-bit CPU. It stores a 40-byte x86 register image in `pc-cpu.bin` and 1 MiB of real-mode memory in `pc-ram.bin`. The C runner loads those images, executes instructions, and writes both back in one atomic Git commit per batch. Use a batch size of `1` for instruction-by-instruction Git history; larger batches reduce commits.
+
+The current core only implements a small 16-bit real-mode instruction subset. It does not yet provide PC devices, firmware, an operating system, protected/long mode, or game compatibility.
+
+The demo commands below write to `origin/hw-bus`. Run them only when that remote branch is the one you intend to change:
+```bash
+# Explicitly initialize/reset the x86 demo machine at the BIOS reset vector.
+python -m pc.run --init-demo
+
+# Execute the demo in two-instruction Git snapshots (the demo halts after four instructions).
+python -m pc.run --steps 100 --batch-size 2
+
+# Or record one Git commit per instruction.
+python -m pc.run --steps 4 --batch-size 1 --trace
+```
+
+Run the local-remote end-to-end integration test and existing tests with:
+```bash
+python -m unittest discover -s tests -v
+```
+
+Run the standalone C CPU tests with:
+```bash
+gcc -std=c11 -Wall -Wextra -Werror pc/x86_cpu.c tests/x86_cpu_test.c -o x86_cpu_test
+./x86_cpu_test
+```
 
 ---
 

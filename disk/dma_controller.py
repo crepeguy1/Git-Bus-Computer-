@@ -4,8 +4,8 @@ import sys
 import time
 
 # Allow importing GitMotherboard from ../tools
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tools")))
-from bus import GitMotherboard
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from tools.bus import GitMotherboard
 
 SECTOR_SIZE = 512
 MAX_SECTORS = 128

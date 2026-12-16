@@ -134,3 +134,28 @@ All components format commit messages consistently so `git log hw-bus --oneline`
 [KBD  #0007] KEY_DOWN 0x57 ('W') -> io.bin
 [ASM  #0001] FLASH rom (128B) -> ram.bin@0x0200
 ```
+
+---
+
+## 6. Experimental x86 PC Extension
+
+The separate x86 experiment stores its state on the same `hw-bus` branch without changing the existing 8-bit `cpu.bin` / `ram.bin` ABI.
+
+| File | Size | Description |
+| :--- | :---: | :--- |
+| `pc-cpu.bin` | 40 B | Little-endian 16-bit general and segment registers, `IP`, `FLAGS`, 64-bit instruction count, status, and 3 reserved bytes |
+| `pc-ram.bin` | 1 MiB | 20-bit real-mode address space; physical addresses wrap at 1 MiB |
+
+`pc/run.py` loads both images from `origin/hw-bus`, runs the C x86 core, and commits the updated CPU and RAM images together. `--batch-size 1` records each instruction as its own Git commit; larger values commit one full machine snapshot per batch. This extension is experimental and currently lacks firmware, PC peripherals, protected mode, and a complete PC instruction set.
+
+`pc-cpu.bin` field offsets:
+
+| Offset | Size | Field |
+| :---: | :---: | :--- |
+| `0x00`–`0x0F` | 16 B | `AX`, `CX`, `DX`, `BX`, `SP`, `BP`, `SI`, `DI` (`u16` each) |
+| `0x10`–`0x17` | 8 B | `CS`, `DS`, `SS`, `ES` (`u16` each) |
+| `0x18` | 2 B | `IP` |
+| `0x1A` | 2 B | `FLAGS` |
+| `0x1C` | 8 B | Instruction count |
+| `0x24` | 1 B | Status: `0x00` running, `0x01` halted, `0xFF` fault |
+| `0x25`–`0x27` | 3 B | Reserved, zero |

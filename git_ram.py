@@ -49,7 +49,10 @@ class GitBusRAM:
 
     def _bootstrap_or_pull(self) -> None:
         """Ensure `ram.bin` exists on the remote branch, then pull it down."""
-        self._git("fetch", "origin", self.branch)
+        remote_ref = f"refs/heads/{self.branch}"
+        if not self._git("ls-remote", "--heads", "origin", remote_ref).strip():
+            self._create_remote_branch()
+
         try:
             self.pull_ram()
         except subprocess.CalledProcessError:
@@ -58,6 +61,30 @@ class GitBusRAM:
                 f"[BUS INIT] allocate {self.size}B ({self.filename})",
             )
             self.pull_ram()
+
+    def _create_remote_branch(self) -> None:
+        """Create an empty root commit so the first RAM image has a branch parent."""
+        remote_ref = f"refs/heads/{self.branch}"
+        with tempfile.NamedTemporaryFile(delete=False) as tmp_idx:
+            tmp_idx_path = tmp_idx.name
+        os.unlink(tmp_idx_path)
+
+        try:
+            empty_tree = self._git(
+                "write-tree",
+                env={"GIT_INDEX_FILE": tmp_idx_path},
+            ).decode().strip()
+        finally:
+            if os.path.exists(tmp_idx_path):
+                os.unlink(tmp_idx_path)
+
+        root_commit = self._git(
+            "commit-tree",
+            empty_tree,
+            "-m",
+            f"[BUS INIT] create {self.branch}",
+        ).decode().strip()
+        self._git("push", "origin", f"{root_commit}:{remote_ref}")
 
     def pull_ram(self) -> None:
         """Fetch remote repo state and let Git materialize `ram.bin` on disk."""
