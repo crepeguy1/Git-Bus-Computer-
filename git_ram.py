@@ -53,14 +53,20 @@ class GitBusRAM:
         if not self._git("ls-remote", "--heads", "origin", remote_ref).strip():
             self._create_remote_branch()
 
-        try:
-            self.pull_ram()
-        except subprocess.CalledProcessError:
+        self._git("fetch", "origin", self.branch)
+        if not self._git(
+            "ls-tree",
+            "--name-only",
+            f"origin/{self.branch}",
+            "--",
+            self.filename,
+        ).strip():
             self._commit_and_push_image(
                 bytes(self.size),
                 f"[BUS INIT] allocate {self.size}B ({self.filename})",
             )
-            self.pull_ram()
+            self._git("fetch", "origin", self.branch)
+        self._checkout_ram()
 
     def _create_remote_branch(self) -> None:
         """Create an empty root commit so the first RAM image has a branch parent."""
@@ -89,6 +95,9 @@ class GitBusRAM:
     def pull_ram(self) -> None:
         """Fetch remote repo state and let Git materialize `ram.bin` on disk."""
         self._git("fetch", "origin", self.branch)
+        self._checkout_ram()
+
+    def _checkout_ram(self) -> None:
         self._git("checkout", f"origin/{self.branch}", "--", self.filename)
 
     def _commit_and_push_image(self, image_bytes: bytes, message: str) -> None:

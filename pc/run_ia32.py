@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from pc.hardware_profile import RAM_CAPACITY_BYTES
+from pc.hardware_profile import DISK_CAPACITY_BYTES, RAM_CAPACITY_BYTES
 from pc.sparse_device import GitSparseDevice
 from tools.bus import GitMotherboard
 
@@ -23,6 +23,16 @@ RAM_DEVICE = "ram"
 FIBONACCI_RESULT_ADDRESS = 0x300
 FIBONACCI_RESULT_COUNT = 10
 FIBONACCI_STEP_COUNT = 102
+DISK_DEVICE = "disk"
+DISK_SECTOR_SIZE = 512
+KERNEL_DISK_OFFSET = DISK_SECTOR_SIZE
+KERNEL_IMAGE_SIZE = DISK_SECTOR_SIZE
+KERNEL_IMAGE_HEADER = struct.Struct("<8sII")
+KERNEL_IMAGE_MAGIC = b"GITKERN1"
+KERNEL_ENTRY_OFFSET = KERNEL_IMAGE_HEADER.size
+KERNEL_LOAD_ADDRESS = 0x10000
+KERNEL_RESULT_ADDRESS = 0x300
+KERNEL_RESULT_VALUE = 0xC0DEF00D
 DEFAULT_SEGMENTS = (
     (0, 0, 0xFFFFFFFF, 0x9B, 0xC0),
     (0, 0, 0xFFFFFFFF, 0x93, 0xC0),
@@ -158,6 +168,41 @@ def create_protected_fibonacci_machine() -> tuple[bytes, bytes]:
     return cpu_state, bytes(memory)
 
 
+def create_git_kernel_demo_image() -> bytes:
+    image = bytearray(KERNEL_IMAGE_SIZE)
+    program = bytearray(
+        [
+            0x0F, 0x01, 0x15, 0, 0, 0, 0,             # LGDT [patched address]
+            0xB8, 0x11, 0x00, 0x00, 0x00,             # MOV EAX, CR0.PE | ET
+            0x0F, 0x22, 0xC0,                         # MOV CR0, EAX
+            0xEA, 0, 0, 0, 0, 0x08, 0,               # JMP far, patched below
+        ]
+    )
+    protected_entry = KERNEL_ENTRY_OFFSET + len(program)
+    struct.pack_into("<I", program, 3, KERNEL_LOAD_ADDRESS + 0x80)
+    struct.pack_into("<I", program, 16, KERNEL_LOAD_ADDRESS + protected_entry)
+    program.extend(
+        [
+            0xB8, 0x10, 0x00, 0x00, 0x00,             # MOV EAX, data selector
+            0x8E, 0xD8,                               # MOV DS, AX
+            0x8E, 0xD0,                               # MOV SS, AX
+            0xB8, 0x0D, 0xF0, 0xDE, 0xC0,             # MOV EAX, result marker
+            0xA3, 0x00, 0x03, 0x00, 0x00,             # MOV [0x300], EAX
+            0xF4,                                     # HLT
+        ]
+    )
+    image[:KERNEL_IMAGE_HEADER.size] = KERNEL_IMAGE_HEADER.pack(
+        KERNEL_IMAGE_MAGIC,
+        KERNEL_ENTRY_OFFSET,
+        KERNEL_IMAGE_SIZE,
+    )
+    image[KERNEL_ENTRY_OFFSET : KERNEL_ENTRY_OFFSET + len(program)] = program
+    image[0x80:0x86] = struct.pack("<HI", 0x17, KERNEL_LOAD_ADDRESS + 0x100)
+    _write_gdt_descriptor(image, 0x108, 0, 0xFFFFF, 0x9A, 0xC0)
+    _write_gdt_descriptor(image, 0x110, 0, 0xFFFFF, 0x92, 0xC0)
+    return bytes(image)
+
+
 def _write_gdt_descriptor(
     memory: bytearray,
     address: int,
@@ -226,6 +271,45 @@ def initialize_protected_fibonacci(motherboard: GitMotherboard) -> str:
     )
     if commit is None:
         raise RuntimeError("Protected-mode Fibonacci initialization produced no Git changes")
+    return commit
+
+
+def initialize_git_kernel_demo(motherboard: GitMotherboard) -> str:
+    image = create_git_kernel_demo_image()
+    disk = GitSparseDevice(motherboard, DISK_DEVICE, DISK_CAPACITY_BYTES)
+    disk.write(KERNEL_DISK_OFFSET, image)
+    commit = disk.commit("[IA32 BIOS] STORE test kernel on Git-backed disk")
+    if commit is None:
+        raise RuntimeError("Kernel disk initialization produced no Git changes")
+    return commit
+
+
+def boot_git_kernel_demo(motherboard: GitMotherboard) -> str:
+    disk = GitSparseDevice(motherboard, DISK_DEVICE, DISK_CAPACITY_BYTES)
+    header = disk.read(KERNEL_DISK_OFFSET, KERNEL_IMAGE_HEADER.size)
+    magic, entry_offset, image_size = KERNEL_IMAGE_HEADER.unpack(header)
+    if magic != KERNEL_IMAGE_MAGIC:
+        raise ValueError("Git-backed disk does not contain the test kernel image")
+    if image_size != KERNEL_IMAGE_SIZE:
+        raise ValueError(f"test kernel image must be exactly {KERNEL_IMAGE_SIZE} bytes")
+    if not KERNEL_IMAGE_HEADER.size <= entry_offset < image_size:
+        raise ValueError("test kernel entry point is outside its disk image")
+    if image_size > RAM_CAPACITY_BYTES - KERNEL_LOAD_ADDRESS:
+        raise ValueError("test kernel image does not fit in guest RAM")
+
+    image = disk.read(KERNEL_DISK_OFFSET, image_size)
+    cpu_state = encode_cpu_state(
+        (0,) * 8,
+        eip=KERNEL_LOAD_ADDRESS + entry_offset,
+    )
+    ram = GitSparseDevice(motherboard, RAM_DEVICE, RAM_CAPACITY_BYTES)
+    ram.write(KERNEL_LOAD_ADDRESS, image)
+    commit = ram.commit(
+        f"[IA32 BIOS] BOOT Git-backed kernel at 0x{KERNEL_LOAD_ADDRESS:08X}",
+        {CPU_CHIP: cpu_state},
+    )
+    if commit is None:
+        raise RuntimeError("Kernel boot produced no Git changes")
     return commit
 
 
@@ -316,6 +400,16 @@ def main() -> None:
         help="Initialize a protected-mode Fibonacci workload",
     )
     parser.add_argument(
+        "--init-kernel-demo",
+        action="store_true",
+        help="Store a protected-mode test kernel on the Git-backed disk",
+    )
+    parser.add_argument(
+        "--boot-kernel-demo",
+        action="store_true",
+        help="Load the test kernel from the Git-backed disk into guest RAM",
+    )
+    parser.add_argument(
         "--load-raw",
         type=Path,
         help="Load a local raw 32-bit flat binary (not an EXE or operating-system image)",
@@ -347,6 +441,8 @@ def main() -> None:
     initialization_options = (
         args.init_demo,
         args.init_protected_fibonacci,
+        args.init_kernel_demo,
+        args.boot_kernel_demo,
         args.load_raw is not None,
     )
     if sum(initialization_options) > 1:
@@ -363,6 +459,15 @@ def main() -> None:
     if args.init_protected_fibonacci:
         commit = initialize_protected_fibonacci(motherboard)
         print(f"Initialized protected-mode Fibonacci on origin/{args.branch} [{commit[:7]}]")
+    if args.init_kernel_demo:
+        commit = initialize_git_kernel_demo(motherboard)
+        print(f"Stored test kernel on Git-backed disk on origin/{args.branch} [{commit[:7]}]")
+    if args.boot_kernel_demo:
+        try:
+            commit = boot_git_kernel_demo(motherboard)
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(f"Booted test kernel from Git-backed disk on origin/{args.branch} [{commit[:7]}]")
     if args.load_raw is not None:
         load_address = args.load_address if args.load_address is not None else 0x1000
         entry_address = args.entry if args.entry is not None else load_address

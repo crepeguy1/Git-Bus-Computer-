@@ -5,14 +5,21 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from pc.hardware_profile import RAM_CAPACITY_BYTES
+from pc.run_ia32 import CPU_CHIP as IA32_CPU_CHIP
+from pc.run_ia32 import encode_cpu_state as encode_ia32_cpu_state
+from pc.sparse_device import GitSparseDevice
 from tools.bus import GitMotherboard
 
-CPU_STATE_SIZE = 40
+CPU_LEGACY_STATE_SIZE = 40
+CPU_STATE_SIZE = 54
 RAM_IMAGE_SIZE = 1 << 20
 FLOPPY_IMAGE_SIZE = 1_474_560
-CPU_STATE = struct.Struct("<14HQB3x")
+CPU_STATE_PREFIX = struct.Struct("<14HQB3x")
+CPU_STATE_EXTENSION = struct.Struct("<IIHI")
 STATUS_RUNNING = 0
 STATUS_HALTED = 1
+STATUS_HANDOFF = 2
 STATUS_FAULT = 0xFF
 CPU_CHIP = "pc-cpu.bin"
 RAM_CHIP = "pc-ram.bin"
@@ -23,23 +30,103 @@ def encode_cpu_state(
     registers: tuple[int, ...],
     cycles: int,
     status: int = STATUS_RUNNING,
+    cr0: int = 0x10,
+    gdtr_base: int = 0,
+    gdtr_limit: int = 0,
+    handoff_eip: int = 0,
 ) -> bytes:
     if len(registers) != 14:
         raise ValueError("CPU state requires 14 register values")
     if not 0 <= cycles < 1 << 64:
         raise ValueError("cycle count must fit in an unsigned 64-bit integer")
-    if status not in (STATUS_RUNNING, STATUS_HALTED, STATUS_FAULT):
+    if status not in (STATUS_RUNNING, STATUS_HALTED, STATUS_HANDOFF, STATUS_FAULT):
         raise ValueError(f"invalid CPU status: {status}")
-    return CPU_STATE.pack(*registers, cycles, status)
+    if not 0 <= cr0 < 1 << 32 or not 0 <= gdtr_base < 1 << 32:
+        raise ValueError("CR0 and GDTR base must fit in unsigned 32-bit integers")
+    if not 0 <= gdtr_limit < 1 << 16:
+        raise ValueError("GDTR limit must fit in an unsigned 16-bit integer")
+    if not 0 <= handoff_eip < 1 << 32:
+        raise ValueError("handoff EIP must fit in an unsigned 32-bit integer")
+    return (
+        CPU_STATE_PREFIX.pack(*registers, cycles, status)
+        + CPU_STATE_EXTENSION.pack(cr0, gdtr_base, gdtr_limit, handoff_eip)
+    )
 
 
 def decode_cpu_state(state: bytes) -> tuple[tuple[int, ...], int, int]:
-    if len(state) != CPU_STATE_SIZE:
-        raise ValueError(f"{CPU_CHIP} must be exactly {CPU_STATE_SIZE} bytes")
-    values = CPU_STATE.unpack(state)
+    if len(state) not in (CPU_LEGACY_STATE_SIZE, CPU_STATE_SIZE):
+        raise ValueError(
+            f"{CPU_CHIP} must be exactly {CPU_LEGACY_STATE_SIZE} or {CPU_STATE_SIZE} bytes"
+        )
+    values = CPU_STATE_PREFIX.unpack(state[:CPU_LEGACY_STATE_SIZE])
     registers = values[:14]
     cycles, status = values[14:]
     return registers, cycles, status
+
+
+def upgrade_cpu_state(state: bytes) -> bytes:
+    registers, cycles, status = decode_cpu_state(state)
+    if len(state) == CPU_STATE_SIZE:
+        return state
+    return encode_cpu_state(registers, cycles, status)
+
+
+def decode_cpu_extension(state: bytes) -> tuple[int, int, int, int]:
+    if len(state) == CPU_LEGACY_STATE_SIZE:
+        return 0x10, 0, 0, 0
+    return CPU_STATE_EXTENSION.unpack(state[CPU_LEGACY_STATE_SIZE:])
+
+
+def _read_gdt_segment(
+    memory: bytes,
+    selector: int,
+    gdtr_base: int,
+    gdtr_limit: int,
+) -> tuple[int, int, int, int, int]:
+    if (selector & 0x4) != 0:
+        raise ValueError("LDT selectors are not supported during CPU handoff")
+    entry_offset = selector & 0xFFF8
+    if entry_offset > gdtr_limit or gdtr_limit - entry_offset < 7:
+        raise ValueError(f"selector 0x{selector:04X} is outside the loaded GDT")
+    address = gdtr_base + entry_offset
+    if address + 8 > len(memory):
+        raise ValueError("GDT descriptor exceeds real-mode memory")
+    descriptor = memory[address:address + 8]
+    limit = int.from_bytes(descriptor[0:2], "little") | ((descriptor[6] & 0x0F) << 16)
+    base = (
+        descriptor[2]
+        | (descriptor[3] << 8)
+        | (descriptor[4] << 16)
+        | (descriptor[7] << 24)
+    )
+    flags = descriptor[6] & 0xF0
+    if flags & 0x80:
+        limit = (limit << 12) | 0xFFF
+    return selector, base, limit, descriptor[5], flags
+
+
+def _create_ia32_handoff_state(cpu_state: bytes, memory: bytes) -> bytes:
+    registers, cycles, status = decode_cpu_state(cpu_state)
+    if status != STATUS_HANDOFF:
+        raise ValueError("16-bit CPU state is not at a protected-mode handoff")
+    cr0, gdtr_base, gdtr_limit, handoff_eip = decode_cpu_extension(cpu_state)
+
+    cs = _read_gdt_segment(memory, registers[8], gdtr_base, gdtr_limit)
+    ds = (registers[9], registers[9] << 4, 0xFFFF, 0x93, 0)
+    ss = (registers[10], registers[10] << 4, 0xFFFF, 0x93, 0)
+    es = (registers[11], registers[11] << 4, 0xFFFF, 0x93, 0)
+    fs = (0, 0, 0xFFFF, 0x93, 0)
+    gs = (0, 0, 0xFFFF, 0x93, 0)
+    return encode_ia32_cpu_state(
+        tuple(registers[:8]),
+        eip=handoff_eip,
+        eflags=registers[13],
+        cycles=cycles,
+        cr0=cr0,
+        gdtr_base=gdtr_base,
+        gdtr_limit=gdtr_limit,
+        segments=(cs, ds, es, ss, fs, gs),
+    )
 
 
 def create_demo_machine() -> tuple[bytes, bytes]:
@@ -57,7 +144,7 @@ def create_boot_demo_machine() -> tuple[bytes, bytes, bytes]:
     cpu_state, initial_memory = create_demo_machine()
     memory = bytearray(initial_memory)
     memory[0xFFFF0:0xFFFF5] = bytes([0xEA, 0x00, 0x00, 0x00, 0xF0])
-    memory[0xF0000:0xF001B] = bytes(
+    bios = bytes(
         [
             0xB8, 0x00, 0x00,       # MOV AX, 0
             0x8E, 0xC0,             # MOV ES, AX
@@ -71,6 +158,7 @@ def create_boot_demo_machine() -> tuple[bytes, bytes, bytes]:
             0xF4,                   # error: HLT
         ]
     )
+    memory[0xF0000:0xF0000 + len(bios)] = bios
 
     boot_sector = bytearray(512)
     boot_sector[:27] = bytes(
@@ -88,11 +176,55 @@ def create_boot_demo_machine() -> tuple[bytes, bytes, bytes]:
         ]
     )
     boot_sector[510:512] = b"\x55\xAA"
-    payload = bytes([0xB8, 0x34, 0x12, 0x05, 0x01, 0x00, 0xF4])
+    second_stage = bytearray(512)
+    real_mode_code = bytes(
+        [
+            0x0F, 0x01, 0x16, 0x80, 0x7E,       # LGDT [0x7E80]
+            0xB8, 0x11, 0x00,                   # MOV AX, 0x11
+            0x0F, 0x22, 0xC0,                   # MOV CR0, AX
+            0x66, 0xEA, 0x40, 0x7E, 0, 0, 0x08, 0,  # JMP 0008:00007E40
+        ]
+    )
+    protected_mode_code = bytes(
+        [
+            0xB8, 0x10, 0x00, 0x00, 0x00,       # MOV EAX, data selector
+            0x8E, 0xD8,                         # MOV DS, AX
+            0x8E, 0xD0,                         # MOV SS, AX
+            0xB8, 0x34, 0x12, 0x00, 0x00,       # MOV EAX, 0x1234
+            0x05, 0x01, 0x00, 0x00, 0x00,       # ADD EAX, 1
+            0xA3, 0x00, 0x03, 0x00, 0x00,       # MOV [0x300], EAX
+            0xF4,                               # HLT
+        ]
+    )
+    second_stage[:len(real_mode_code)] = real_mode_code
+    second_stage[0x40:0x40 + len(protected_mode_code)] = protected_mode_code
+    second_stage[0x80:0x85] = bytes([0x17, 0x00, 0x90, 0x7E, 0x00])
+    _write_x86_descriptor(second_stage, 0x98, 0, 0xFFFFF, 0x9A, 0xC0)
+    _write_x86_descriptor(second_stage, 0xA0, 0, 0xFFFFF, 0x92, 0xC0)
+
     disk = bytearray(FLOPPY_IMAGE_SIZE)
     disk[:512] = boot_sector
-    disk[512:512 + len(payload)] = payload
+    disk[512:1024] = second_stage
     return cpu_state, bytes(memory), bytes(disk)
+
+
+def _write_x86_descriptor(
+    memory: bytearray,
+    address: int,
+    base: int,
+    limit: int,
+    access: int,
+    flags: int,
+) -> None:
+    memory[address:address + 8] = struct.pack(
+        "<HHBBBB",
+        limit & 0xFFFF,
+        base & 0xFFFF,
+        (base >> 16) & 0xFF,
+        access,
+        ((limit >> 16) & 0x0F) | flags,
+        (base >> 24) & 0xFF,
+    )
 
 
 def build_runner(output_path: Path) -> None:
@@ -130,7 +262,7 @@ def run_batch(
     if step_limit < 1:
         raise ValueError("step_limit must be at least one")
 
-    cpu_state = bytes(motherboard.read_chip(CPU_CHIP))
+    cpu_state = upgrade_cpu_state(bytes(motherboard.read_chip(CPU_CHIP)))
     memory = bytes(motherboard.read_chip(RAM_CHIP, fetch_first=False))
     disk = bytes(motherboard.read_chip(FLOPPY_CHIP, fetch_first=False))
     decode_cpu_state(cpu_state)
@@ -169,10 +301,28 @@ def run_batch(
         f"[PC  #{cycles:08d}] EXECUTE up to {step_limit} instructions "
         f"status=0x{status:02X} -> {CPU_CHIP}, {RAM_CHIP}"
     )
-    commit = motherboard.commit_chips(
-        {CPU_CHIP: updated_cpu, RAM_CHIP: updated_memory},
-        message,
-    )
+    if status == STATUS_HANDOFF:
+        ia32_cpu_state = _create_ia32_handoff_state(updated_cpu, updated_memory)
+        guest_ram = GitSparseDevice(motherboard, "ram", RAM_CAPACITY_BYTES)
+        guest_image = guest_ram.read_image()
+        guest_image[:RAM_IMAGE_SIZE] = updated_memory
+        guest_ram.update_from_image(guest_image)
+        del guest_image
+        commit = guest_ram.commit(
+            f"{message}; handoff to protected-mode {IA32_CPU_CHIP}",
+            {
+                CPU_CHIP: updated_cpu,
+                RAM_CHIP: updated_memory,
+                IA32_CPU_CHIP: ia32_cpu_state,
+            },
+        )
+        if commit is None:
+            raise RuntimeError("Protected-mode handoff produced no Git changes")
+    else:
+        commit = motherboard.commit_chips(
+            {CPU_CHIP: updated_cpu, RAM_CHIP: updated_memory},
+            message,
+        )
     return result.stdout, commit, cycles, status
 
 
@@ -249,8 +399,11 @@ def main() -> None:
             print(f"Committed PC snapshot at cycle {cycles} [{commit[:7]}]")
             remaining -= step_limit
             if status != STATUS_RUNNING:
-                state_name = "halted" if status == STATUS_HALTED else "faulted"
-                print(f"PC execution {state_name}.")
+                if status == STATUS_HANDOFF:
+                    print("Real-mode CPU handed off to the protected-mode IA-32 core.")
+                else:
+                    state_name = "halted" if status == STATUS_HALTED else "faulted"
+                    print(f"PC execution {state_name}.")
                 break
 
 

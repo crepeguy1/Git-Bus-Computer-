@@ -143,15 +143,15 @@ The separate x86 experiment stores its state on the same `hw-bus` branch without
 
 | File | Size | Description |
 | :--- | :---: | :--- |
-| `pc-cpu.bin` | 40 B | Little-endian 16-bit general and segment registers, `IP`, `FLAGS`, 64-bit instruction count, status, and 3 reserved bytes |
+| `pc-cpu.bin` | 54 B | 40-byte legacy register/status prefix plus CR0, GDTR, and protected-mode handoff EIP |
 | `pc-ram.bin` | 1 MiB | 20-bit real-mode address space; physical addresses wrap at 1 MiB |
 | `pc-floppy.img` | 1.44 MiB | 80-cylinder, 2-head, 18-sector-per-track floppy image |
 
-`pc/run.py` loads the CPU, RAM, and floppy images from `origin/hw-bus`, runs the C x86 core, and commits updated CPU and RAM images together. Disk reads are read-only; the boot disk itself remains in Git. `--batch-size 1` records each instruction as its own Git commit; larger values commit one machine snapshot per batch.
+`pc/run.py` loads the CPU, RAM, and floppy images from `origin/hw-bus`, runs the C x86 core, and commits updated CPU and RAM images together. Disk reads are read-only; the boot disk itself remains in Git. `--batch-size 1` records each instruction as its own Git commit; larger values commit one machine snapshot per batch. Existing 40-byte `pc-cpu.bin` images are upgraded to 54 bytes when the Python runner loads them.
 
-The `--init-boot-demo` path starts at the x86 reset vector, far-jumps to a small BIOS-like stub, loads the first floppy sector to `0000:7C00`, then transfers control to it. The boot sector requests sector 2 through a narrow emulator hook for `INT 13h, AH=02h`; the hook supports CHS reads from floppy drive 0, sets `CF` and `AH` on failure, and does not execute a real BIOS interrupt handler. This proves a boot sector can load and run a second stage from Git-backed disk, but is not a general BIOS implementation.
+The `--init-boot-demo` path starts at the x86 reset vector, far-jumps to a small BIOS-like stub, loads the first floppy sector to `0000:7C00`, then transfers control to it. The boot sector requests sector 2 through a narrow emulator hook for `INT 13h, AH=02h`; the hook supports CHS reads from floppy drive 0, sets `CF` and `AH` on failure, and does not execute a real BIOS interrupt handler. The second stage executes `LGDT`, sets CR0.PE, and performs a 32-bit far jump. At that validated code-descriptor jump, the runner atomically stores the 16-bit CPU snapshot, 32-bit `ia32-cpu.bin` state, `pc-ram.bin`, and corresponding sparse IA-32 RAM pages in one Git commit. `pc.run_ia32` then continues at the protected-mode entry point. This is a one-way boot-time handoff between two cores, not a fully unified mode-switching CPU.
 
-The 16-bit core still lacks a full real-mode instruction set, IVT/`IRET` interrupt handling, PC peripherals, protected-mode transition, and an operating system. The separate 32-bit IA-32 prototype has a minimal GDT-based protected-mode transition, but the cores are not yet connected. Neither can boot Windows or run commercial games.
+The 16-bit core still lacks a full real-mode instruction set, IVT/`IRET` interrupt handling, PC peripherals, and an operating system. The bridge only supports the demonstrated GDT-based ring-0 transition; it does not add paging, exceptions, privilege changes, or general BIOS support. Neither core can boot Windows or run commercial games.
 
 `pc-cpu.bin` field offsets:
 
@@ -162,8 +162,12 @@ The 16-bit core still lacks a full real-mode instruction set, IVT/`IRET` interru
 | `0x18` | 2 B | `IP` |
 | `0x1A` | 2 B | `FLAGS` |
 | `0x1C` | 8 B | Instruction count |
-| `0x24` | 1 B | Status: `0x00` running, `0x01` halted, `0xFF` fault |
+| `0x24` | 1 B | Status: `0x00` running, `0x01` halted, `0x02` protected-mode handoff, `0xFF` fault |
 | `0x25`–`0x27` | 3 B | Reserved, zero |
+| `0x28` | 4 B | CR0 |
+| `0x2C` | 4 B | GDTR base |
+| `0x30` | 2 B | GDTR limit |
+| `0x32` | 4 B | 32-bit handoff EIP |
 
 ## 7. Experimental Halo PC Minimum Hardware Profile
 
@@ -187,5 +191,7 @@ The 32-bit subset is run on the Git bus by `pc/run_ia32.py`. It expands sparse R
 This is not a complete protected-mode CPU. Only the GDT and ring 0 are supported; LDTs, privilege changes, 16-bit protected-mode segments, paging, interrupts/exceptions, IDT/TSS, BIOS, and operating-system boot are not implemented. Enabling CR0.PG faults explicitly. The older `pc/x86_cpu.c` remains a separate 16-bit prototype; the original bus machine remains 8-bit with 4 KiB RAM and a 64 KiB disk. The T&L-capable GPU and DirectX compatibility are not implemented, and no Halo executable is being run.
 
 The new 32-bit core's `ia32-cpu.bin` state format is 138 bytes. Its original 56-byte prefix retains eight little-endian 32-bit general registers, `EIP`, `EFLAGS`, instruction count, and status; the extension stores CR0, GDTR, and six 12-byte segment caches. Existing 56-byte CPU states are accepted and expanded with reset segment state on the first runner execution. This milestone enables a small protected-mode transition, but does not make the machine capable of booting an operating system.
+
+The test-kernel demonstration stores a 512-byte image at sector 1 (byte offset 512) of the sparse Git-backed disk. `--boot-kernel-demo` validates its small header, loads the image at guest RAM address `0x10000`, and commits CPU plus RAM state; the kernel then performs the supported GDT/CR0.PE transition and writes a test marker before halting. The loader is host-side test firmware rather than an emulated BIOS or hardware disk controller, and the kernel is not an operating system.
 
 Sparse capacity is not the same as free space: only allocated pages consume Git object storage, but filling the entire virtual disk would still mean storing 1.2 GB in Git, which may exceed ordinary GitHub repository limits or quotas.

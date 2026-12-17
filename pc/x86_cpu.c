@@ -9,9 +9,23 @@ static uint16_t read_u16_le(const uint8_t *bytes) {
     return (uint16_t)(bytes[0] | ((uint16_t)bytes[1] << 8));
 }
 
+static uint32_t read_u32_le(const uint8_t *bytes) {
+    return (uint32_t)bytes[0] |
+           ((uint32_t)bytes[1] << 8) |
+           ((uint32_t)bytes[2] << 16) |
+           ((uint32_t)bytes[3] << 24);
+}
+
 static void write_u16_le(uint8_t *bytes, uint16_t value) {
     bytes[0] = (uint8_t)value;
     bytes[1] = (uint8_t)(value >> 8);
+}
+
+static void write_u32_le(uint8_t *bytes, uint32_t value) {
+    bytes[0] = (uint8_t)value;
+    bytes[1] = (uint8_t)(value >> 8);
+    bytes[2] = (uint8_t)(value >> 16);
+    bytes[3] = (uint8_t)(value >> 24);
 }
 
 uint32_t x86_physical_address(uint16_t segment, uint16_t offset) {
@@ -22,17 +36,25 @@ void x86_cpu_reset(X86Cpu *cpu) {
     *cpu = (X86Cpu){0};
     cpu->cs = 0xFFFF;
     cpu->flags = 0x0002;
+    cpu->cr0 = 0x10;
     cpu->status = X86_STATUS_RUNNING;
 }
 
-int x86_cpu_decode(X86Cpu *cpu, const uint8_t state[X86_CPU_STATE_SIZE]) {
+int x86_cpu_decode(X86Cpu *cpu, const uint8_t *state, size_t state_size) {
+    if (state_size != X86_CPU_LEGACY_STATE_SIZE &&
+        state_size != X86_CPU_STATE_SIZE) {
+        return 0;
+    }
+
     uint8_t status = state[36];
     if (status != X86_STATUS_RUNNING &&
         status != X86_STATUS_HALTED &&
+        status != X86_STATUS_HANDOFF &&
         status != X86_STATUS_FAULT) {
         return 0;
     }
 
+    x86_cpu_reset(cpu);
     cpu->ax = read_u16_le(state + 0);
     cpu->cx = read_u16_le(state + 2);
     cpu->dx = read_u16_le(state + 4);
@@ -52,6 +74,12 @@ int x86_cpu_decode(X86Cpu *cpu, const uint8_t state[X86_CPU_STATE_SIZE]) {
         cpu->cycles |= (uint64_t)state[28 + i] << (i * 8);
     }
     cpu->status = (X86Status)status;
+    if (state_size == X86_CPU_STATE_SIZE) {
+        cpu->cr0 = read_u32_le(state + 40);
+        cpu->gdtr_base = read_u32_le(state + 44);
+        cpu->gdtr_limit = read_u16_le(state + 48);
+        cpu->handoff_eip = read_u32_le(state + 50);
+    }
     return 1;
 }
 
@@ -75,6 +103,10 @@ void x86_cpu_encode(const X86Cpu *cpu, uint8_t state[X86_CPU_STATE_SIZE]) {
         state[28 + i] = (uint8_t)(cpu->cycles >> (i * 8));
     }
     state[36] = (uint8_t)cpu->status;
+    write_u32_le(state + 40, cpu->cr0);
+    write_u32_le(state + 44, cpu->gdtr_base);
+    write_u16_le(state + 48, cpu->gdtr_limit);
+    write_u32_le(state + 50, cpu->handoff_eip);
 }
 
 static uint16_t *register16(X86Cpu *cpu, uint8_t index) {
@@ -135,6 +167,11 @@ static uint8_t fetch8(X86Cpu *cpu, const uint8_t *memory) {
 static uint16_t fetch16(X86Cpu *cpu, const uint8_t *memory) {
     uint16_t low = fetch8(cpu, memory);
     return (uint16_t)(low | ((uint16_t)fetch8(cpu, memory) << 8));
+}
+
+static uint32_t fetch32(X86Cpu *cpu, const uint8_t *memory) {
+    uint16_t low = fetch16(cpu, memory);
+    return (uint32_t)low | ((uint32_t)fetch16(cpu, memory) << 16);
 }
 
 static void set_szp(X86Cpu *cpu, uint16_t result) {
@@ -235,6 +272,39 @@ static void bios_int13(
              count, cylinder, head, sector);
 }
 
+static int protected_code_target(
+    const X86Cpu *cpu,
+    const uint8_t *memory,
+    uint16_t selector,
+    uint32_t offset
+) {
+    uint32_t entry_offset = selector & 0xFFF8u;
+    if ((selector & 0x4) != 0 || (selector & 0x3) != 0 ||
+        entry_offset > cpu->gdtr_limit || cpu->gdtr_limit - entry_offset < 7) {
+        return 0;
+    }
+
+    uint64_t address = (uint64_t)cpu->gdtr_base + entry_offset;
+    if (address + 8 > X86_MEMORY_SIZE) {
+        return 0;
+    }
+    const uint8_t *descriptor = memory + (size_t)address;
+    uint32_t limit = read_u16_le(descriptor) |
+                     ((uint32_t)(descriptor[6] & 0x0F) << 16);
+    uint8_t access = descriptor[5];
+    uint8_t flags = descriptor[6] & 0xF0;
+    if ((flags & 0x80) != 0) {
+        limit = (limit << 12) | 0xFFF;
+    }
+
+    return (access & 0x98) == 0x98 &&
+           ((access >> 5) & 0x3) == 0 &&
+           (access & 0x04) == 0 &&
+           (flags & 0x40) != 0 &&
+           (flags & 0x20) == 0 &&
+           offset <= limit;
+}
+
 uint8_t x86_step(
     X86Cpu *cpu,
     uint8_t *memory,
@@ -251,8 +321,17 @@ uint8_t x86_step(
     uint16_t instruction_ip = cpu->ip;
     uint8_t opcode = fetch8(cpu, memory);
     cpu->cycles++;
+    uint8_t operand32 = 0;
+    if (opcode == 0x66) {
+        operand32 = 1;
+        opcode = fetch8(cpu, memory);
+    }
 
-    if (opcode == 0x90) {
+    if (operand32 && opcode != 0xEA) {
+        cpu->status = X86_STATUS_FAULT;
+        snprintf(trace_out, trace_cap, "FAULT: unsupported operand-size prefix at %04X:%04X",
+                 cpu->cs, instruction_ip);
+    } else if (opcode == 0x90) {
         snprintf(trace_out, trace_cap, "NOP");
     } else if (opcode == 0xF4) {
         cpu->status = X86_STATUS_HALTED;
@@ -305,12 +384,61 @@ uint8_t x86_step(
             return 1;
         }
         bios_int13(cpu, memory, disk, disk_size, trace_out, trace_cap);
+    } else if (opcode == 0x0F) {
+        uint8_t second_opcode = fetch8(cpu, memory);
+        if (second_opcode == 0x01) {
+            uint8_t modrm = fetch8(cpu, memory);
+            if (modrm != 0x16) {
+                cpu->status = X86_STATUS_FAULT;
+                snprintf(trace_out, trace_cap, "FAULT: unsupported LGDT addressing mode");
+                return 1;
+            }
+            uint16_t offset = fetch16(cpu, memory);
+            uint32_t address = x86_physical_address(cpu->ds, offset);
+            if ((uint64_t)address + 5 > X86_MEMORY_SIZE) {
+                cpu->status = X86_STATUS_FAULT;
+                snprintf(trace_out, trace_cap, "FAULT: LGDT operand out of bounds");
+                return 1;
+            }
+            cpu->gdtr_limit = read_u16_le(memory + address);
+            cpu->gdtr_base = (uint32_t)memory[address + 2] |
+                             ((uint32_t)memory[address + 3] << 8) |
+                             ((uint32_t)memory[address + 4] << 16);
+            snprintf(trace_out, trace_cap, "LGDT [%04X:%04X]", cpu->ds, offset);
+        } else if (second_opcode == 0x22) {
+            uint8_t modrm = fetch8(cpu, memory);
+            if (modrm != 0xC0) {
+                cpu->status = X86_STATUS_FAULT;
+                snprintf(trace_out, trace_cap, "FAULT: unsupported MOV to control register");
+                return 1;
+            }
+            cpu->cr0 = cpu->ax;
+            snprintf(trace_out, trace_cap, "MOV CR0, AX");
+        } else {
+            cpu->status = X86_STATUS_FAULT;
+            snprintf(trace_out, trace_cap, "FAULT: unsupported opcode 0x0F 0x%02X",
+                     second_opcode);
+        }
     } else if (opcode == 0xEA) {
-        uint16_t offset = fetch16(cpu, memory);
+        uint32_t offset = operand32 ? fetch32(cpu, memory) : fetch16(cpu, memory);
         uint16_t segment = fetch16(cpu, memory);
-        cpu->ip = offset;
-        cpu->cs = segment;
-        snprintf(trace_out, trace_cap, "JMP far %04X:%04X", segment, offset);
+        if ((cpu->cr0 & X86_CR0_PE) != 0) {
+            if (!protected_code_target(cpu, memory, segment, offset)) {
+                cpu->status = X86_STATUS_FAULT;
+                snprintf(trace_out, trace_cap, "FAULT: invalid protected-mode code selector 0x%04X",
+                         segment);
+                return 1;
+            }
+            cpu->cs = segment;
+            cpu->ip = (uint16_t)offset;
+            cpu->handoff_eip = offset;
+            cpu->status = X86_STATUS_HANDOFF;
+            snprintf(trace_out, trace_cap, "PROTECTED-MODE HANDOFF %04X:%08X", segment, offset);
+        } else {
+            cpu->ip = (uint16_t)offset;
+            cpu->cs = segment;
+            snprintf(trace_out, trace_cap, "JMP far %04X:%04X", segment, (uint16_t)offset);
+        }
     } else {
         cpu->status = X86_STATUS_FAULT;
         snprintf(trace_out, trace_cap, "FAULT: unsupported opcode 0x%02X at %04X:%04X",

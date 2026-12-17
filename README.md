@@ -136,13 +136,15 @@ Use **W/S** to move and **A/D** to turn. View the output with `gpu/index.html`. 
 
 ### Experimental Git-Bus x86 PC Core
 
-The x86 experiment is integrated with the same `hw-bus` branch, independently of the original 8-bit CPU. It stores a 40-byte x86 register image in `pc-cpu.bin`, 1 MiB of real-mode memory in `pc-ram.bin`, and a 1.44 MiB floppy image in `pc-floppy.img`. The C runner executes instructions and commits updated CPU and RAM images together per batch. A minimal BIOS-like reset stub can load a boot sector, whose INT 13h read hook can load one second-stage sector from the Git-backed floppy.
+The x86 experiment is integrated with the same `hw-bus` branch, independently of the original 8-bit CPU. It stores a 54-byte x86 register image in `pc-cpu.bin`, 1 MiB of real-mode memory in `pc-ram.bin`, and a 1.44 MiB floppy image in `pc-floppy.img`. The boot demo reads a second-stage sector from the Git-backed floppy, makes a narrow GDT/CR0.PE transition, and atomically hands CPU and RAM state to the separate 32-bit IA-32 core.
 
-This remains a small 16-bit real-mode prototype, not a complete BIOS or bootable PC. It lacks general PC peripherals, protected-mode transition, an operating system, and game compatibility.
+This is a limited one-way boot-time bridge, not a unified CPU or complete BIOS/bootable PC. The emulator still lacks general PC peripherals, paging, interrupts, most x86 instructions, a compatible operating system, and game compatibility.
 
 ### Experimental Halo PC Minimum Hardware Profile
 
 `pc/hardware_profile.py` records the minimum target for the 2003 Windows PC release of Halo: 32-bit x86 (Pentium II/Athlon class), 128 MiB RAM, 1.2 GB disk, and a 32 MiB T&L-capable DirectX 8.1-era GPU. `pc/sparse_device.py` provides sparse Git-backed RAM and disk at those capacities. A separate [32-bit x86 CPU prototype](pc/ia32_cpu.c) now supports a minimal GDT-based protected-mode transition alongside common register, memory, branch, and stack operations. It is not a compatible PC emulator: paging, interrupts, most x86 instructions, BIOS, the required operating system, and GPU are still missing. See the [hardware specification](docs/spec.md) for details.
+
+A small protected-mode test kernel can now be stored in the Git-backed disk, loaded into guest RAM, and executed by the IA-32 subset. Its loader is host-side test firmware, not a PC BIOS or operating-system boot path. See the [usage guide](docs/usage.md) for commands and current limitations.
 
 The demo commands below write to `origin/hw-bus`. Run them only when that remote branch is the one you intend to change:
 ```bash
@@ -154,6 +156,14 @@ python -m pc.run --steps 100 --batch-size 2
 
 # Or record one Git commit per instruction.
 python -m pc.run --steps 4 --batch-size 1 --trace
+
+```
+
+To demonstrate floppy boot, the protected-mode handoff, and IA-32 continuation instead:
+```bash
+python -m pc.run --init-boot-demo
+python -m pc.run --steps 100 --batch-size 100
+python -m pc.run_ia32 --steps 7 --batch-size 7
 ```
 
 Run the local-remote end-to-end integration test and existing tests with:

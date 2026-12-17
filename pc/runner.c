@@ -92,7 +92,7 @@ int main(int argc, char **argv) {
         free(disk);
         return 1;
     }
-    if (!x86_cpu_decode(&cpu, state)) {
+    if (!x86_cpu_decode(&cpu, state, sizeof(state))) {
         fprintf(stderr, "Invalid CPU status byte in %s\n", argv[1]);
         free(memory);
         free(disk);

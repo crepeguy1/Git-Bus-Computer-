@@ -11,11 +11,20 @@ from pc.run_ia32 import (
     CPU_STATE_SIZE,
     FIBONACCI_RESULT_ADDRESS,
     FIBONACCI_STEP_COUNT,
+    KERNEL_DISK_OFFSET,
+    KERNEL_ENTRY_OFFSET,
+    KERNEL_IMAGE_SIZE,
+    KERNEL_LOAD_ADDRESS,
+    KERNEL_RESULT_ADDRESS,
+    KERNEL_RESULT_VALUE,
     STATUS_HALTED,
     build_runner,
+    boot_git_kernel_demo,
+    create_git_kernel_demo_image,
     decode_cpu_state,
     encode_cpu_state,
     initialize_demo,
+    initialize_git_kernel_demo,
     initialize_protected_fibonacci,
     initialize_raw_binary,
     run_batch,
@@ -142,6 +151,50 @@ class Ia32GitBusIntegrationTests(unittest.TestCase):
                 FIBONACCI_RESULT_ADDRESS,
             )
             self.assertEqual(fibonacci, (0, 1, 1, 2, 3, 5, 8, 13, 21, 34))
+
+    def test_boots_protected_kernel_from_git_backed_disk(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="git-ram-ia32-kernel-test-") as temp_dir:
+            motherboard = self.make_motherboard(Path(temp_dir))
+            image = create_git_kernel_demo_image()
+            self.assertEqual(len(image), KERNEL_IMAGE_SIZE)
+
+            disk_commit = initialize_git_kernel_demo(motherboard)
+            disk_page_path = "pc/disk/page-0000000000000000.bin"
+            committed_disk = motherboard.git("show", f"{disk_commit}:{disk_page_path}")
+            self.assertEqual(
+                committed_disk[KERNEL_DISK_OFFSET : KERNEL_DISK_OFFSET + KERNEL_IMAGE_SIZE],
+                image,
+            )
+
+            boot_git_kernel_demo(motherboard)
+            staged_cpu = bytes(motherboard.read_chip(CPU_CHIP, fetch_first=False))
+            staged_registers, staged_eip, _, _, _ = decode_cpu_state(staged_cpu)
+            self.assertEqual(staged_eip, KERNEL_LOAD_ADDRESS + KERNEL_ENTRY_OFFSET)
+            self.assertEqual(staged_registers, (0,) * 8)
+
+            output, commit_sha, cycles, status = run_batch(
+                motherboard,
+                self.runner_path,
+                step_limit=10,
+                trace=True,
+            )
+            self.assertIn("LGDT", output)
+            self.assertIn("JMP far", output)
+            self.assertEqual((cycles, status), (10, STATUS_HALTED))
+
+            committed_cpu = motherboard.git("show", f"{commit_sha}:{CPU_CHIP}")
+            self.assertEqual(decode_cpu_state(committed_cpu)[0][0], KERNEL_RESULT_VALUE)
+            result_page = motherboard.git("show", f"{commit_sha}:pc/ram/page-{0:016x}.bin")
+            self.assertEqual(
+                struct.unpack_from("<I", result_page, KERNEL_RESULT_ADDRESS)[0],
+                KERNEL_RESULT_VALUE,
+            )
+            loaded_kernel_page = motherboard.git(
+                "show",
+                f"{commit_sha}:pc/ram/page-{KERNEL_LOAD_ADDRESS // 4096:016x}.bin",
+            )
+            self.assertEqual(loaded_kernel_page[:KERNEL_IMAGE_SIZE], image)
+            self.assertEqual(motherboard.git("show", f"{commit_sha}:{disk_page_path}"), committed_disk)
 
     def test_loads_raw_flat_binary_and_commits_execution(self) -> None:
         with tempfile.TemporaryDirectory(prefix="git-ram-ia32-raw-test-") as temp_dir:

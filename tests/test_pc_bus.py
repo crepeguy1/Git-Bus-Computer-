@@ -13,8 +13,16 @@ from pc.run import (
     build_runner,
     create_boot_demo_machine,
     create_demo_machine,
+    decode_cpu_extension,
     decode_cpu_state,
     run_batch,
+)
+from pc.run_ia32 import (
+    CPU_CHIP as IA32_CPU_CHIP,
+    STATUS_HALTED as IA32_STATUS_HALTED,
+    build_runner as build_ia32_runner,
+    decode_cpu_state as decode_ia32_cpu_state,
+    run_batch as run_ia32_batch,
 )
 from tools.bus import GitMotherboard
 
@@ -25,7 +33,9 @@ class GitBusX86IntegrationTests(unittest.TestCase):
         cls.runner_dir = tempfile.TemporaryDirectory(prefix="git-ram-pc-test-")
         suffix = ".exe" if os.name == "nt" else ""
         cls.runner_path = Path(cls.runner_dir.name) / f"x86-runner{suffix}"
+        cls.ia32_runner_path = Path(cls.runner_dir.name) / f"ia32-runner{suffix}"
         build_runner(cls.runner_path)
+        build_ia32_runner(cls.ia32_runner_path)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -131,27 +141,45 @@ class GitBusX86IntegrationTests(unittest.TestCase):
             )[0x7C00:0x7E00]
             self.assertEqual(loaded_boot_sector, disk[:512])
 
-            boot_trace, _, cycles, status = run_batch(
-                motherboard, self.runner_path, step_limit=11, trace=True
+            handoff_trace, commit_sha, cycles, status = run_batch(
+                motherboard, self.runner_path, step_limit=15, trace=True
             )
-            self.assertIn("BIOS INT 13h read 1 sector(s) from CHS 0/0/2", boot_trace)
-            self.assertEqual((cycles, status), (19, 0))
-            loaded_second_stage = motherboard.read_chip(
-                RAM_CHIP,
-                fetch_first=False,
-            )[0x7E00:0x8000]
-            self.assertEqual(loaded_second_stage, disk[512:1024])
-
-            stage_trace, commit_sha, cycles, status = run_batch(
-                motherboard, self.runner_path, step_limit=3, trace=True
-            )
-            self.assertIn("ADD AX, 0x0001", stage_trace)
-            self.assertEqual((cycles, status), (22, STATUS_HALTED))
+            self.assertIn("BIOS INT 13h read 1 sector(s) from CHS 0/0/2", handoff_trace)
+            self.assertIn("LGDT", handoff_trace)
+            self.assertIn("MOV CR0, AX", handoff_trace)
+            self.assertIn("PROTECTED-MODE HANDOFF", handoff_trace)
+            self.assertEqual((cycles, status), (23, 2))
 
             persisted_cpu = bytes(motherboard.read_chip(CPU_CHIP))
             registers, persisted_cycles, persisted_status = decode_cpu_state(persisted_cpu)
-            self.assertEqual(registers[0], 0x1235)
-            self.assertEqual((persisted_cycles, persisted_status), (22, STATUS_HALTED))
+            self.assertEqual((persisted_cycles, persisted_status), (23, 2))
+            self.assertEqual(decode_cpu_extension(persisted_cpu)[0], 0x11)
+            pc_memory = motherboard.read_chip(RAM_CHIP, fetch_first=False)
+            self.assertEqual(pc_memory[0x7C00:0x7E00], disk[:512])
+            self.assertEqual(pc_memory[0x7E00:0x8000], disk[512:1024])
+
+            ia32_cpu = bytes(motherboard.read_chip(IA32_CPU_CHIP, fetch_first=False))
+            ia32_registers, ia32_eip, _, ia32_cycles, ia32_status = decode_ia32_cpu_state(
+                ia32_cpu
+            )
+            self.assertEqual((ia32_eip, ia32_cycles, ia32_status), (0x7E40, 23, 0))
+            self.assertEqual(ia32_registers[0], 0x11)
+
+            protected_trace, commit_sha, cycles, status = run_ia32_batch(
+                motherboard,
+                self.ia32_runner_path,
+                step_limit=7,
+                trace=True,
+            )
+            self.assertIn("MOV segment[1]", protected_trace)
+            self.assertEqual((cycles, status), (30, IA32_STATUS_HALTED))
+            persisted_ia32 = bytes(motherboard.read_chip(IA32_CPU_CHIP))
+            self.assertEqual(decode_ia32_cpu_state(persisted_ia32)[0][0], 0x1235)
+            guest_ram_page = motherboard.git(
+                "show",
+                f"{commit_sha}:pc/ram/page-{0:016x}.bin",
+            )
+            self.assertEqual(guest_ram_page[0x300:0x304], b"\x35\x12\x00\x00")
             self.assertEqual(
                 motherboard.git("show", f"{commit_sha}:pc-floppy.img"),
                 disk,

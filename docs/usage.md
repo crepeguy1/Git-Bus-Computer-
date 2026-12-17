@@ -6,7 +6,7 @@ This guide covers the current Git-backed 8-bit computer, its sprite demos, the b
 
 The `hw-bus` Git branch is the shared hardware bus. The original machine stores its CPU, RAM, display, disk, and input state in `cpu.bin`, `ram.bin`, `vram.bin`, `disk.bin`, and `io.bin`. The CPU process commits machine updates to the bus; the keyboard process writes key presses; and the browser reads the display state.
 
-The separate 16-bit x86 experiment stores `pc-cpu.bin`, `pc-ram.bin`, and a floppy image on `hw-bus`. It now has a minimal BIOS-like reset stub and an INT 13h disk-read hook for a boot-sector demonstration, but it cannot boot Windows or play games. The separate 32-bit x86 subset stores `ia32-cpu.bin` and sparse 128 MiB RAM pages; it supports a minimal GDT-based protected-mode transition, but not paging, a complete BIOS, an operating system, or a GPU. Neither path can currently run PC games. See [the hardware specification](spec.md).
+The x86 experiment stores its 16-bit CPU, RAM, and floppy on `hw-bus`; its boot demo can hand off through a small GDT/CR0.PE transition to the separate 32-bit core. The 32-bit core then uses `ia32-cpu.bin` and sparse 128 MiB RAM pages. This demonstrates one boot path, not a complete BIOS, PC, or operating system; neither path can currently run PC games. See [the hardware specification](spec.md).
 
 ## Requirements
 
@@ -155,14 +155,15 @@ Use `--batch-size 1 --trace` to commit and print each instruction separately. Do
 
 ### Boot a sector from the Git-backed floppy
 
-This demonstration initializes a small BIOS reset stub, a 1.44 MiB floppy image, a boot sector, and a second-stage program. The boot sector reads the second sector with the emulator's INT 13h hook; the second stage adds two values and halts with `AX=0x1235`. This is a narrow BIOS service simulation, not a complete BIOS or OS boot. Initialization resets the x86 demo images and writes to `origin/hw-bus`:
+This demonstration initializes a BIOS-like reset stub, a 1.44 MiB floppy image, a boot sector, and a second-stage program. The boot sector reads sector 2 through the emulator's `INT 13h, AH=02h` hook. The second stage loads a GDT, sets `CR0.PE`, and far-jumps to a 32-bit code descriptor. The runner atomically hands off CPU and RAM state to the IA-32 core; this is one boot-time bridge, not a unified CPU implementation. Initialization resets the x86 demo images and writes to `origin/hw-bus`:
 
 ```powershell
 python -m pc.run --init-boot-demo
-python -m pc.run --steps 22 --batch-size 22
+python -m pc.run --steps 100 --batch-size 100
+python -m pc.run_ia32 --steps 7 --batch-size 7
 ```
 
-For instruction-by-instruction traces, use `python -m pc.run --steps 22 --batch-size 1 --trace`. The BIOS hook currently supports CHS reads from floppy drive 0 only; unsupported requests set the carry flag and an error code. It does not implement a real interrupt vector table or `IRET`.
+The 16-bit runner stops at the protected-mode handoff (23 instructions in this demo). The IA-32 stage halts with `EAX=0x1235` and writes `0x1235` at RAM address `0x300`. For instruction-by-instruction real-mode traces, use `python -m pc.run --steps 100 --batch-size 1 --trace`. The disk hook supports CHS reads from floppy drive 0 only; unsupported requests set the carry flag and an error code. It does not implement a real interrupt vector table or `IRET`.
 
 ## Run the 32-bit Git-bus CPU test
 
@@ -203,6 +204,18 @@ python -m pc.run_ia32 --steps 100 --batch-size 100 --trace
 ```
 
 These commands write to `origin/hw-bus` unless `--repo` and `--branch` point to a separate test bus. The loader only supports raw 32-bit code using instructions implemented by this experimental CPU; it is not a general executable loader or a way to run Halo.
+
+### Boot a test kernel from the Git-backed disk
+
+This kernel demo stores a 512-byte test image in sector 1 of the sparse Git-backed disk. The boot command reads the image and its entry point from Git, stages it in guest RAM, and starts the IA-32 core; the kernel then enters protected mode, writes `0xC0DEF00D` to RAM at `0x300`, and halts. This uses a small host-side loader, not a PC BIOS or a general disk controller:
+
+```powershell
+python -m pc.run_ia32 --init-kernel-demo
+python -m pc.run_ia32 --boot-kernel-demo --steps 10 --batch-size 10 --trace
+python -c "from pc.hardware_profile import RAM_CAPACITY_BYTES; from pc.sparse_device import GitSparseDevice; from tools.bus import GitMotherboard; print(GitSparseDevice(GitMotherboard(), 'ram', RAM_CAPACITY_BYTES).read(0x300, 4).hex(' '))"
+```
+
+Expected output: `0d f0 de c0`. These commands write to `origin/hw-bus` unless `--repo` and `--branch` point to a disposable test bus. This proves a kernel image can be persisted on Git-backed storage, loaded, and executed by the current subset; it does not boot an operating system or run Halo.
 
 ## Tests
 
