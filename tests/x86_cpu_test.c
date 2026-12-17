@@ -17,6 +17,7 @@ static void test_reset_vector(void) {
 static void test_move_add_subtract_and_halt(void) {
     X86Cpu cpu;
     uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[1024] = {0};
     char trace[128];
 
     x86_cpu_reset(&cpu);
@@ -26,24 +27,25 @@ static void test_move_add_subtract_and_halt(void) {
     memory[6] = 0x2D; memory[7] = 0x01; memory[8] = 0x00; /* SUB AX, 1 */
     memory[9] = 0xF4;                                       /* HLT */
 
-    assert(x86_step(&cpu, memory, trace, sizeof(trace)) == 1);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
     assert(cpu.ax == 0xFFFF);
-    assert(x86_step(&cpu, memory, trace, sizeof(trace)) == 1);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
     assert(cpu.ax == 0);
     assert((cpu.flags & (X86_FLAG_CARRY | X86_FLAG_ZERO)) ==
            (X86_FLAG_CARRY | X86_FLAG_ZERO));
-    assert(x86_step(&cpu, memory, trace, sizeof(trace)) == 1);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
     assert(cpu.ax == 0xFFFF);
     assert((cpu.flags & X86_FLAG_CARRY) != 0);
-    assert(x86_step(&cpu, memory, trace, sizeof(trace)) == 1);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
     assert(cpu.status == X86_STATUS_HALTED);
     assert(cpu.cycles == 4);
-    assert(x86_step(&cpu, memory, trace, sizeof(trace)) == 0);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 0);
 }
 
 static void test_relative_jump_and_unsupported_opcode(void) {
     X86Cpu cpu;
     uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[1024] = {0};
     char trace[128];
 
     x86_cpu_reset(&cpu);
@@ -56,21 +58,73 @@ static void test_relative_jump_and_unsupported_opcode(void) {
     memory[5] = 0xB8;
     memory[6] = 0x78;
     memory[7] = 0x56;
-    assert(x86_step(&cpu, memory, trace, sizeof(trace)) == 1);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
     assert(cpu.ip == 5);
-    assert(x86_step(&cpu, memory, trace, sizeof(trace)) == 1);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
     assert(cpu.ax == 0x5678);
 
     memory[cpu.ip] = 0x0F;
-    assert(x86_step(&cpu, memory, trace, sizeof(trace)) == 1);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
     assert(cpu.status == X86_STATUS_FAULT);
     assert(strstr(trace, "unsupported opcode 0x0F") != NULL);
+}
+
+static void test_bios_reads_floppy_sector_to_es_bx(void) {
+    X86Cpu cpu;
+    static uint8_t memory[X86_MEMORY_SIZE];
+    uint8_t disk[2 * X86_SECTOR_SIZE] = {0};
+    char trace[128];
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ax = 0x0201;
+    cpu.cx = 0x0002;
+    cpu.dx = 0;
+    cpu.es = 0;
+    cpu.bx = 0x7E00;
+    memory[0] = 0xCD;
+    memory[1] = 0x13;
+    for (uint16_t i = 0; i < X86_SECTOR_SIZE; ++i) {
+        disk[X86_SECTOR_SIZE + i] = (uint8_t)i;
+    }
+
+    assert(x86_step(
+        &cpu, memory, disk, sizeof(disk), trace, sizeof(trace)
+    ) == 1);
+    assert(memcmp(memory + 0x7E00, disk + X86_SECTOR_SIZE, X86_SECTOR_SIZE) == 0);
+    assert((cpu.flags & X86_FLAG_CARRY) == 0);
+    assert((cpu.ax & 0xFF00) == 0);
+    assert((cpu.ax & 0x00FF) == 1);
+    assert(strstr(trace, "read 1 sector") != NULL);
+}
+
+static void test_bios_reports_invalid_sector(void) {
+    X86Cpu cpu;
+    static uint8_t memory[X86_MEMORY_SIZE];
+    uint8_t disk[2 * X86_SECTOR_SIZE] = {0};
+    char trace[128];
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ax = 0x0201;
+    cpu.cx = 0x0013;
+    memory[0] = 0xCD;
+    memory[1] = 0x13;
+
+    assert(x86_step(
+        &cpu, memory, disk, sizeof(disk), trace, sizeof(trace)
+    ) == 1);
+    assert((cpu.flags & X86_FLAG_CARRY) != 0);
+    assert((cpu.ax >> 8) == 0x04);
+    assert(strstr(trace, "read failed") != NULL);
 }
 
 int main(void) {
     test_reset_vector();
     test_move_add_subtract_and_halt();
     test_relative_jump_and_unsupported_opcode();
+    test_bios_reads_floppy_sector_to_es_bx();
+    test_bios_reports_invalid_sector();
     puts("x86 CPU tests passed");
     return 0;
 }

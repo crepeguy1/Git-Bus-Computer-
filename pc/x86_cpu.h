@@ -1,9 +1,12 @@
 #ifndef GIT_RAM_X86_CPU_H
 #define GIT_RAM_X86_CPU_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define X86_MEMORY_SIZE (1u << 20)
+#define X86_FLOPPY_SIZE 1474560u
+#define X86_SECTOR_SIZE 512u
 #define X86_CPU_STATE_SIZE 40
 
 #define X86_FLAG_CARRY    0x0001
@@ -34,7 +37,14 @@ typedef struct {
 void x86_cpu_reset(X86Cpu *cpu);
 int x86_cpu_decode(X86Cpu *cpu, const uint8_t state[X86_CPU_STATE_SIZE]);
 void x86_cpu_encode(const X86Cpu *cpu, uint8_t state[X86_CPU_STATE_SIZE]);
-uint8_t x86_step(X86Cpu *cpu, uint8_t *memory, char *trace_out, uint32_t trace_cap);
+uint8_t x86_step(
+    X86Cpu *cpu,
+    uint8_t *memory,
+    const uint8_t *disk,
+    size_t disk_size,
+    char *trace_out,
+    uint32_t trace_cap
+);
 uint32_t x86_physical_address(uint16_t segment, uint16_t offset);
 
 #endif

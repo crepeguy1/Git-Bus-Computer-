@@ -9,12 +9,14 @@ from tools.bus import GitMotherboard
 
 CPU_STATE_SIZE = 40
 RAM_IMAGE_SIZE = 1 << 20
+FLOPPY_IMAGE_SIZE = 1_474_560
 CPU_STATE = struct.Struct("<14HQB3x")
 STATUS_RUNNING = 0
 STATUS_HALTED = 1
 STATUS_FAULT = 0xFF
 CPU_CHIP = "pc-cpu.bin"
 RAM_CHIP = "pc-ram.bin"
+FLOPPY_CHIP = "pc-floppy.img"
 
 
 def encode_cpu_state(
@@ -49,6 +51,48 @@ def create_demo_machine() -> tuple[bytes, bytes]:
         [0xB8, 0x34, 0x12, 0x05, 0x01, 0x00, 0xF4, 0x90, 0x90]
     )
     return cpu_state, bytes(memory)
+
+
+def create_boot_demo_machine() -> tuple[bytes, bytes, bytes]:
+    cpu_state, initial_memory = create_demo_machine()
+    memory = bytearray(initial_memory)
+    memory[0xFFFF0:0xFFFF5] = bytes([0xEA, 0x00, 0x00, 0x00, 0xF0])
+    memory[0xF0000:0xF001B] = bytes(
+        [
+            0xB8, 0x00, 0x00,       # MOV AX, 0
+            0x8E, 0xC0,             # MOV ES, AX
+            0xBB, 0x00, 0x7C,       # MOV BX, 0x7C00
+            0xB8, 0x01, 0x02,       # MOV AX, 0x0201 (read one sector)
+            0xB9, 0x01, 0x00,       # MOV CX, 0x0001 (CHS 0/0/1)
+            0xBA, 0x00, 0x00,       # MOV DX, 0 (floppy 0)
+            0xCD, 0x13,             # BIOS disk read
+            0x72, 0x05,             # JC error
+            0xEA, 0x00, 0x7C, 0, 0, # JMP 0000:7C00
+            0xF4,                   # error: HLT
+        ]
+    )
+
+    boot_sector = bytearray(512)
+    boot_sector[:27] = bytes(
+        [
+            0xB8, 0x00, 0x00,       # MOV AX, 0
+            0x8E, 0xC0,             # MOV ES, AX
+            0xBB, 0x00, 0x7E,       # MOV BX, 0x7E00
+            0xB8, 0x01, 0x02,       # MOV AX, 0x0201
+            0xB9, 0x02, 0x00,       # MOV CX, 0x0002 (read sector 2)
+            0xBA, 0x00, 0x00,       # MOV DX, 0
+            0xCD, 0x13,
+            0x72, 0x05,
+            0xEA, 0x00, 0x7E, 0, 0,
+            0xF4,
+        ]
+    )
+    boot_sector[510:512] = b"\x55\xAA"
+    payload = bytes([0xB8, 0x34, 0x12, 0x05, 0x01, 0x00, 0xF4])
+    disk = bytearray(FLOPPY_IMAGE_SIZE)
+    disk[:512] = boot_sector
+    disk[512:512 + len(payload)] = payload
+    return cpu_state, bytes(memory), bytes(disk)
 
 
 def build_runner(output_path: Path) -> None:
@@ -88,17 +132,28 @@ def run_batch(
 
     cpu_state = bytes(motherboard.read_chip(CPU_CHIP))
     memory = bytes(motherboard.read_chip(RAM_CHIP, fetch_first=False))
+    disk = bytes(motherboard.read_chip(FLOPPY_CHIP, fetch_first=False))
     decode_cpu_state(cpu_state)
     if len(memory) != RAM_IMAGE_SIZE:
         raise ValueError(f"{RAM_CHIP} must be exactly {RAM_IMAGE_SIZE} bytes")
+    if len(disk) != FLOPPY_IMAGE_SIZE:
+        raise ValueError(f"{FLOPPY_CHIP} must be exactly {FLOPPY_IMAGE_SIZE} bytes")
 
     with tempfile.TemporaryDirectory(prefix="git-ram-pc-") as temp_dir:
         cpu_path = Path(temp_dir) / CPU_CHIP
         ram_path = Path(temp_dir) / RAM_CHIP
+        disk_path = Path(temp_dir) / FLOPPY_CHIP
         cpu_path.write_bytes(cpu_state)
         ram_path.write_bytes(memory)
+        disk_path.write_bytes(disk)
 
-        command = [str(runner_path), str(cpu_path), str(ram_path), str(step_limit)]
+        command = [
+            str(runner_path),
+            str(cpu_path),
+            str(ram_path),
+            str(disk_path),
+            str(step_limit),
+        ]
         if trace:
             command.append("--trace")
         try:
@@ -126,6 +181,11 @@ def main() -> None:
     parser.add_argument("--repo", default=".", help="Git checkout containing the bus remote")
     parser.add_argument("--branch", default="hw-bus", help="Git bus branch")
     parser.add_argument("--init-demo", action="store_true", help="Initialize the reset-vector demo")
+    parser.add_argument(
+        "--init-boot-demo",
+        action="store_true",
+        help="Initialize a boot sector and second-stage program on the Git floppy",
+    )
     parser.add_argument("--steps", type=int, default=0, help="Maximum instructions to execute")
     parser.add_argument(
         "--batch-size",
@@ -142,17 +202,30 @@ def main() -> None:
         parser.error("--batch-size must be at least one")
     if args.trace and args.batch_size != 1:
         parser.error("--trace requires --batch-size 1 for cycle-by-cycle Git commits")
-    if args.steps == 0 and not args.init_demo:
-        parser.error("specify --steps, --init-demo, or both")
+    if args.init_demo and args.init_boot_demo:
+        parser.error("choose only one initialization option")
+    if args.steps == 0 and not (args.init_demo or args.init_boot_demo):
+        parser.error("specify --steps, an initialization option, or both")
 
     motherboard = GitMotherboard(repo_dir=os.path.abspath(args.repo), branch=args.branch)
     if args.init_demo:
         cpu_state, memory = create_demo_machine()
         commit = motherboard.commit_chips(
-            {CPU_CHIP: cpu_state, RAM_CHIP: memory},
+            {
+                CPU_CHIP: cpu_state,
+                RAM_CHIP: memory,
+                FLOPPY_CHIP: bytes(FLOPPY_IMAGE_SIZE),
+            },
             f"[PC BIOS] INITIALIZE reset-vector demo -> {CPU_CHIP}, {RAM_CHIP}",
         )
         print(f"Initialized x86 demo on origin/{args.branch} [{commit[:7]}]")
+    if args.init_boot_demo:
+        cpu_state, memory, disk = create_boot_demo_machine()
+        commit = motherboard.commit_chips(
+            {CPU_CHIP: cpu_state, RAM_CHIP: memory, FLOPPY_CHIP: disk},
+            f"[PC BIOS] INITIALIZE Git-backed floppy boot demo",
+        )
+        print(f"Initialized x86 boot demo on origin/{args.branch} [{commit[:7]}]")
 
     if args.steps == 0:
         return

@@ -56,31 +56,46 @@ static int parse_step_limit(const char *value, uint32_t *steps) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4 && argc != 5) {
-        fprintf(stderr, "Usage: %s <cpu-state> <ram-image> <steps> [--trace]\n", argv[0]);
+    if (argc != 5 && argc != 6) {
+        fprintf(stderr,
+                "Usage: %s <cpu-state> <ram-image> <floppy-image> <steps> [--trace]\n",
+                argv[0]);
         return 2;
     }
 
     uint32_t steps;
-    if (!parse_step_limit(argv[3], &steps)) {
+    if (!parse_step_limit(argv[4], &steps)) {
         fprintf(stderr, "steps must be an integer from 1 to %u\n", UINT32_MAX);
         return 2;
     }
-    int trace_enabled = argc == 5 && strcmp(argv[4], "--trace") == 0;
-    if (argc == 5 && !trace_enabled) {
-        fprintf(stderr, "Unknown option: %s\n", argv[4]);
+    int trace_enabled = argc == 6 && strcmp(argv[5], "--trace") == 0;
+    if (argc == 6 && !trace_enabled) {
+        fprintf(stderr, "Unknown option: %s\n", argv[5]);
         return 2;
     }
 
     uint8_t state[X86_CPU_STATE_SIZE];
-    uint8_t memory[X86_MEMORY_SIZE];
+    uint8_t *memory = malloc(X86_MEMORY_SIZE);
+    uint8_t *disk = malloc(X86_FLOPPY_SIZE);
+    if (memory == NULL || disk == NULL) {
+        fprintf(stderr, "Could not allocate guest RAM and floppy image\n");
+        free(memory);
+        free(disk);
+        return 1;
+    }
+
     X86Cpu cpu;
     if (!read_exact_file(argv[1], state, sizeof(state)) ||
-        !read_exact_file(argv[2], memory, sizeof(memory))) {
+        !read_exact_file(argv[2], memory, X86_MEMORY_SIZE) ||
+        !read_exact_file(argv[3], disk, X86_FLOPPY_SIZE)) {
+        free(memory);
+        free(disk);
         return 1;
     }
     if (!x86_cpu_decode(&cpu, state)) {
         fprintf(stderr, "Invalid CPU status byte in %s\n", argv[1]);
+        free(memory);
+        free(disk);
         return 1;
     }
 
@@ -89,7 +104,7 @@ int main(int argc, char **argv) {
         uint16_t old_cs = cpu.cs;
         uint16_t old_ip = cpu.ip;
         char trace[128];
-        if (!x86_step(&cpu, memory, trace, sizeof(trace))) {
+        if (!x86_step(&cpu, memory, disk, X86_FLOPPY_SIZE, trace, sizeof(trace))) {
             break;
         }
         ++executed;
@@ -101,11 +116,15 @@ int main(int argc, char **argv) {
 
     x86_cpu_encode(&cpu, state);
     if (!write_exact_file(argv[1], state, sizeof(state)) ||
-        !write_exact_file(argv[2], memory, sizeof(memory))) {
+        !write_exact_file(argv[2], memory, X86_MEMORY_SIZE)) {
+        free(memory);
+        free(disk);
         return 1;
     }
 
     printf("executed=%" PRIu32 " cycles=%" PRIu64 " status=0x%02X CS:IP=%04X:%04X\n",
            executed, cpu.cycles, (unsigned)cpu.status, cpu.cs, cpu.ip);
+    free(memory);
+    free(disk);
     return 0;
 }

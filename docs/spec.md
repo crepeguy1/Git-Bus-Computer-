@@ -145,8 +145,13 @@ The separate x86 experiment stores its state on the same `hw-bus` branch without
 | :--- | :---: | :--- |
 | `pc-cpu.bin` | 40 B | Little-endian 16-bit general and segment registers, `IP`, `FLAGS`, 64-bit instruction count, status, and 3 reserved bytes |
 | `pc-ram.bin` | 1 MiB | 20-bit real-mode address space; physical addresses wrap at 1 MiB |
+| `pc-floppy.img` | 1.44 MiB | 80-cylinder, 2-head, 18-sector-per-track floppy image |
 
-`pc/run.py` loads both images from `origin/hw-bus`, runs the C x86 core, and commits the updated CPU and RAM images together. `--batch-size 1` records each instruction as its own Git commit; larger values commit one full machine snapshot per batch. This extension is experimental and currently lacks firmware, PC peripherals, protected mode, and a complete PC instruction set.
+`pc/run.py` loads the CPU, RAM, and floppy images from `origin/hw-bus`, runs the C x86 core, and commits updated CPU and RAM images together. Disk reads are read-only; the boot disk itself remains in Git. `--batch-size 1` records each instruction as its own Git commit; larger values commit one machine snapshot per batch.
+
+The `--init-boot-demo` path starts at the x86 reset vector, far-jumps to a small BIOS-like stub, loads the first floppy sector to `0000:7C00`, then transfers control to it. The boot sector requests sector 2 through a narrow emulator hook for `INT 13h, AH=02h`; the hook supports CHS reads from floppy drive 0, sets `CF` and `AH` on failure, and does not execute a real BIOS interrupt handler. This proves a boot sector can load and run a second stage from Git-backed disk, but is not a general BIOS implementation.
+
+The 16-bit core still lacks a full real-mode instruction set, IVT/`IRET` interrupt handling, PC peripherals, protected-mode transition, and an operating system. The separate 32-bit IA-32 prototype has a minimal GDT-based protected-mode transition, but the cores are not yet connected. Neither can boot Windows or run commercial games.
 
 `pc-cpu.bin` field offsets:
 

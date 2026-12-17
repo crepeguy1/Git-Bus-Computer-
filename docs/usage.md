@@ -6,7 +6,7 @@ This guide covers the current Git-backed 8-bit computer, its sprite demos, the b
 
 The `hw-bus` Git branch is the shared hardware bus. The original machine stores its CPU, RAM, display, disk, and input state in `cpu.bin`, `ram.bin`, `vram.bin`, `disk.bin`, and `io.bin`. The CPU process commits machine updates to the bus; the keyboard process writes key presses; and the browser reads the display state.
 
-The separate x86 experiment also stores its state on `hw-bus`, in `pc-cpu.bin` and `pc-ram.bin`. It is a small 16-bit prototype, not a PC that can boot Windows or play commercial games. A separate 32-bit x86 subset runs through the Git bus with `ia32-cpu.bin` and sparse 128 MiB RAM pages. It supports a minimal GDT-based protected-mode transition and common register/memory operations, but not paging, interrupts, BIOS/OS boot, or a GPU. Neither path can currently load or play PC games. See [the hardware specification](spec.md).
+The separate 16-bit x86 experiment stores `pc-cpu.bin`, `pc-ram.bin`, and a floppy image on `hw-bus`. It now has a minimal BIOS-like reset stub and an INT 13h disk-read hook for a boot-sector demonstration, but it cannot boot Windows or play games. The separate 32-bit x86 subset stores `ia32-cpu.bin` and sparse 128 MiB RAM pages; it supports a minimal GDT-based protected-mode transition, but not paging, a complete BIOS, an operating system, or a GPU. Neither path can currently run PC games. See [the hardware specification](spec.md).
 
 ## Requirements
 
@@ -142,7 +142,7 @@ Use the keyboard terminal for **W/S** to move and **A/D** to turn. View its outp
 
 ## Experimental x86 PC prototype
 
-This separate prototype stores `pc-cpu.bin` and `pc-ram.bin` on `hw-bus`. Its current instruction set is intentionally small; it does not yet include PC devices, a complete firmware/BIOS, an operating system, or game support.
+This separate prototype stores `pc-cpu.bin`, `pc-ram.bin`, and `pc-floppy.img` on `hw-bus`. Its instruction set is intentionally small; it has a minimal reset stub and a BIOS-like INT 13h floppy-read hook, not a complete firmware/BIOS or operating system.
 
 The following commands **write commits to `origin/hw-bus`** and initialize/reset the x86 demo images:
 
@@ -152,6 +152,17 @@ python -m pc.run --steps 100 --batch-size 2
 ```
 
 Use `--batch-size 1 --trace` to commit and print each instruction separately. Do not run this prototype at the same time as another process that modifies the same bus state.
+
+### Boot a sector from the Git-backed floppy
+
+This demonstration initializes a small BIOS reset stub, a 1.44 MiB floppy image, a boot sector, and a second-stage program. The boot sector reads the second sector with the emulator's INT 13h hook; the second stage adds two values and halts with `AX=0x1235`. This is a narrow BIOS service simulation, not a complete BIOS or OS boot. Initialization resets the x86 demo images and writes to `origin/hw-bus`:
+
+```powershell
+python -m pc.run --init-boot-demo
+python -m pc.run --steps 22 --batch-size 22
+```
+
+For instruction-by-instruction traces, use `python -m pc.run --steps 22 --batch-size 1 --trace`. The BIOS hook currently supports CHS reads from floppy drive 0 only; unsupported requests set the carry flag and an error code. It does not implement a real interrupt vector table or `IRET`.
 
 ## Run the 32-bit Git-bus CPU test
 

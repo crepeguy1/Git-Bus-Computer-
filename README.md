@@ -136,9 +136,9 @@ Use **W/S** to move and **A/D** to turn. View the output with `gpu/index.html`. 
 
 ### Experimental Git-Bus x86 PC Core
 
-The x86 experiment is integrated with the same `hw-bus` branch, independently of the original 8-bit CPU. It stores a 40-byte x86 register image in `pc-cpu.bin` and 1 MiB of real-mode memory in `pc-ram.bin`. The C runner loads those images, executes instructions, and writes both back in one atomic Git commit per batch. Use a batch size of `1` for instruction-by-instruction Git history; larger batches reduce commits.
+The x86 experiment is integrated with the same `hw-bus` branch, independently of the original 8-bit CPU. It stores a 40-byte x86 register image in `pc-cpu.bin`, 1 MiB of real-mode memory in `pc-ram.bin`, and a 1.44 MiB floppy image in `pc-floppy.img`. The C runner executes instructions and commits updated CPU and RAM images together per batch. A minimal BIOS-like reset stub can load a boot sector, whose INT 13h read hook can load one second-stage sector from the Git-backed floppy.
 
-The current core only implements a small 16-bit real-mode instruction subset. It does not yet provide PC devices, firmware, an operating system, protected/long mode, or game compatibility.
+This remains a small 16-bit real-mode prototype, not a complete BIOS or bootable PC. It lacks general PC peripherals, protected-mode transition, an operating system, and game compatibility.
 
 ### Experimental Halo PC Minimum Hardware Profile
 
