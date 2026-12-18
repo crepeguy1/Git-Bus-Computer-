@@ -26,6 +26,7 @@ typedef enum {
     X86_STATUS_RUNNING = 0,
     X86_STATUS_HALTED = 1,
     X86_STATUS_HANDOFF = 2,
+    X86_STATUS_DISK_REQUEST = 3,
     X86_STATUS_FAULT = 0xFF
 } X86Status;
 

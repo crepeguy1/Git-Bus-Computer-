@@ -66,32 +66,45 @@ class GitMotherboard:
             remote_ref = f"origin/{self.branch}"
             parent_commit = self.git("rev-parse", remote_ref).decode().strip()
 
-            with tempfile.NamedTemporaryFile(delete=False) as tmp_idx:
-                tmp_idx_path = tmp_idx.name
-            os.unlink(tmp_idx_path)
+            with tempfile.TemporaryDirectory(prefix="git-bus-commit-") as temp_dir:
+                index_path = os.path.join(temp_dir, "index")
+                update_items = list(updates.items())
+                blob_paths = []
+                for index, (_, data) in enumerate(update_items):
+                    blob_path = os.path.join(temp_dir, f"blob-{index}")
+                    with open(blob_path, "wb") as blob_file:
+                        blob_file.write(data)
+                    blob_paths.append(blob_path)
 
-            try:
-                idx_env = {"GIT_INDEX_FILE": tmp_idx_path}
+                blob_ids = self.git(
+                    "hash-object",
+                    "-w",
+                    "--stdin-paths",
+                    input_bytes=b"".join(
+                        os.fsencode(path) + b"\n" for path in blob_paths
+                    ),
+                ).decode().splitlines()
+                if len(blob_ids) != len(update_items):
+                    raise RuntimeError("Git returned an unexpected number of blob IDs")
+
+                idx_env = {"GIT_INDEX_FILE": index_path}
                 self.git("read-tree", parent_commit, env=idx_env)
-
-                for filename, data in updates.items():
-                    blob_sha = (
-                        self.git("hash-object", "-w", "--stdin", input_bytes=data)
-                        .decode()
-                        .strip()
-                    )
-                    self.git(
-                        "update-index",
-                        "--add",
-                        "--cacheinfo",
-                        f"100644,{blob_sha},{filename}",
-                        env=idx_env,
-                    )
-
+                index_info = b"".join(
+                    b"100644 "
+                    + blob_id.encode("ascii")
+                    + b"\t"
+                    + os.fsencode(filename)
+                    + b"\0"
+                    for (filename, _), blob_id in zip(update_items, blob_ids)
+                )
+                self.git(
+                    "update-index",
+                    "-z",
+                    "--index-info",
+                    input_bytes=index_info,
+                    env=idx_env,
+                )
                 tree_sha = self.git("write-tree", env=idx_env).decode().strip()
-            finally:
-                if os.path.exists(tmp_idx_path):
-                    os.unlink(tmp_idx_path)
 
             new_commit = (
                 self.git("commit-tree", tree_sha, "-p", parent_commit, "-m", message)

@@ -119,12 +119,43 @@ static void test_bios_reports_invalid_sector(void) {
     assert(strstr(trace, "read failed") != NULL);
 }
 
+static void test_bios_requests_git_backed_hard_disk_read(void) {
+    X86Cpu cpu;
+    static uint8_t memory[X86_MEMORY_SIZE];
+    uint8_t floppy[X86_SECTOR_SIZE] = {0};
+    uint8_t state[X86_CPU_STATE_SIZE];
+    char trace[128];
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ax = 0x0201;
+    cpu.cx = 0x0002;
+    cpu.dx = 0x0080;
+    cpu.es = 0;
+    cpu.bx = 0x8000;
+    memory[0] = 0xCD;
+    memory[1] = 0x13;
+
+    assert(x86_step(
+        &cpu, memory, floppy, sizeof(floppy), trace, sizeof(trace)
+    ) == 1);
+    assert(cpu.status == X86_STATUS_DISK_REQUEST);
+    assert(cpu.ip == 2);
+    assert(cpu.cycles == 1);
+    assert(strstr(trace, "hard disk read pending from CHS 0/0/2") != NULL);
+
+    x86_cpu_encode(&cpu, state);
+    assert(x86_cpu_decode(&cpu, state, sizeof(state)) == 1);
+    assert(cpu.status == X86_STATUS_DISK_REQUEST);
+}
+
 int main(void) {
     test_reset_vector();
     test_move_add_subtract_and_halt();
     test_relative_jump_and_unsupported_opcode();
     test_bios_reads_floppy_sector_to_es_bx();
     test_bios_reports_invalid_sector();
+    test_bios_requests_git_backed_hard_disk_read();
     puts("x86 CPU tests passed");
     return 0;
 }

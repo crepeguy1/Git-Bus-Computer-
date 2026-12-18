@@ -149,7 +149,7 @@ The separate x86 experiment stores its state on the same `hw-bus` branch without
 
 `pc/run.py` loads the CPU, RAM, and floppy images from `origin/hw-bus`, runs the C x86 core, and commits updated CPU and RAM images together. Disk reads are read-only; the boot disk itself remains in Git. `--batch-size 1` records each instruction as its own Git commit; larger values commit one machine snapshot per batch. Existing 40-byte `pc-cpu.bin` images are upgraded to 54 bytes when the Python runner loads them.
 
-The `--init-boot-demo` path starts at the x86 reset vector, far-jumps to a small BIOS-like stub, loads the first floppy sector to `0000:7C00`, then transfers control to it. The boot sector requests sector 2 through a narrow emulator hook for `INT 13h, AH=02h`; the hook supports CHS reads from floppy drive 0, sets `CF` and `AH` on failure, and does not execute a real BIOS interrupt handler. The second stage executes `LGDT`, sets CR0.PE, and performs a 32-bit far jump. At that validated code-descriptor jump, the runner atomically stores the 16-bit CPU snapshot, 32-bit `ia32-cpu.bin` state, `pc-ram.bin`, and corresponding sparse IA-32 RAM pages in one Git commit. `pc.run_ia32` then continues at the protected-mode entry point. This is a one-way boot-time handoff between two cores, not a fully unified mode-switching CPU.
+The `--init-boot-demo` path starts at the x86 reset vector, far-jumps to a small BIOS-like stub, loads floppy sector 1 to `0000:7C00`, then transfers control to it. The boot sector requests floppy sector 2 through a narrow emulator hook for `INT 13h, AH=02h`; the second-stage code requests floppy sector 2 through the same guest instruction path, then requests hard-disk drive `0x80`, CHS `0/0/2` (LBA 1). The CPU yields with status `0x03`; Python reads the requested bytes through `GitSparseDevice` from `pc/disk/` and resumes execution. The guest loader places the kernel at `0000:8000`. Floppy geometry is 80 cylinders × 2 heads × 18 sectors per track; hard-disk reads use 255 heads × 63 sectors per track. Unsupported requests set `CF` and `AH` on failure, and the hook does not execute a real BIOS interrupt handler. The second stage loads its GDT, sets CR0.PE, and far-jumps to the kernel. At that validated code-descriptor jump, the runner atomically stores the 16-bit CPU snapshot, 32-bit `ia32-cpu.bin` state, `pc-ram.bin`, and corresponding sparse IA-32 RAM pages in one Git commit. `pc.run_ia32` then continues at the kernel entry point. This is a guest-requested disk-read plus a one-way handoff between two cores, not a complete BIOS or fully unified CPU.
 
 The 16-bit core still lacks a full real-mode instruction set, IVT/`IRET` interrupt handling, PC peripherals, and an operating system. The bridge only supports the demonstrated GDT-based ring-0 transition; it does not add paging, exceptions, privilege changes, or general BIOS support. Neither core can boot Windows or run commercial games.
 
@@ -162,7 +162,7 @@ The 16-bit core still lacks a full real-mode instruction set, IVT/`IRET` interru
 | `0x18` | 2 B | `IP` |
 | `0x1A` | 2 B | `FLAGS` |
 | `0x1C` | 8 B | Instruction count |
-| `0x24` | 1 B | Status: `0x00` running, `0x01` halted, `0x02` protected-mode handoff, `0xFF` fault |
+| `0x24` | 1 B | Status: `0x00` running, `0x01` halted, `0x02` protected-mode handoff, `0x03` pending Git-backed disk read, `0xFF` fault |
 | `0x25`–`0x27` | 3 B | Reserved, zero |
 | `0x28` | 4 B | CR0 |
 | `0x2C` | 4 B | GDTR base |
@@ -184,7 +184,7 @@ The target profile in `pc/hardware_profile.py` reflects the published minimum re
 
 Source: [Halopedia — Halo: Combat Evolved (PC port), system requirements](https://www.halopedia.org/Halo:_Combat_Evolved_(PC_port)#System_requirements).
 
-`pc/sparse_device.py` provides Git-backed, 4 KiB sparse RAM and disk devices at the profile capacities. Pages are stored under `pc/ram/` and `pc/disk/`. Unwritten pages read as zero and are not materialized in Git. Dirty pages are committed together; the disk has a partial final page, and accesses beyond the exact byte capacity are rejected.
+`pc/sparse_device.py` provides Git-backed, 4 KiB sparse RAM and disk devices at the profile capacities. Pages are stored under `pc/ram/` and `pc/disk/`. Unwritten pages read as zero and are not materialized in Git. Dirty pages are committed together; the disk has a partial final page, and accesses beyond the exact byte capacity are rejected. The guest BIOS hook reads requested hard-disk sectors from this sparse device without materializing the full disk.
 
 The 32-bit subset is run on the Git bus by `pc/run_ia32.py`. It expands sparse RAM to a temporary 128 MiB image for execution, then commits the updated CPU state and only changed 4 KiB RAM pages together. Implemented operations include immediate and ModR/M `MOV`, 32-bit `ADD`/`SUB`/`XOR`/`CMP`/`TEST`, `LEA`, immediate arithmetic groups, `INC`/`DEC`, stack operations, `CALL`/`RET`, short/near conditional jumps, `LGDT`, `MOV` to/from CR0, `MOV` to data segment registers, and immediate far jumps. A minimal protected-mode transition is supported: load a GDT, set CR0.PE, far-jump to a present 32-bit ring-0 code descriptor, and load ring-0 data/stack descriptors. Segment bases and limits are checked for instruction fetches, memory operands, and stack accesses.
 
@@ -192,6 +192,6 @@ This is not a complete protected-mode CPU. Only the GDT and ring 0 are supported
 
 The new 32-bit core's `ia32-cpu.bin` state format is 138 bytes. Its original 56-byte prefix retains eight little-endian 32-bit general registers, `EIP`, `EFLAGS`, instruction count, and status; the extension stores CR0, GDTR, and six 12-byte segment caches. Existing 56-byte CPU states are accepted and expanded with reset segment state on the first runner execution. This milestone enables a small protected-mode transition, but does not make the machine capable of booting an operating system.
 
-The test-kernel demonstration stores a 512-byte image at sector 1 (byte offset 512) of the sparse Git-backed disk. `--boot-kernel-demo` validates its small header, loads the image at guest RAM address `0x10000`, and commits CPU plus RAM state; the kernel then performs the supported GDT/CR0.PE transition and writes a test marker before halting. The loader is host-side test firmware rather than an emulated BIOS or hardware disk controller, and the kernel is not an operating system.
+The separate IA-32 kernel smoke test stores a 512-byte image in sector 1 of the sparse disk, then uses a host-side loader to stage it in RAM. It remains a test convenience and is not the guest boot path; the boot demo loads its kernel from the Git-backed hard disk using a guest-requested real-mode BIOS read.
 
 Sparse capacity is not the same as free space: only allocated pages consume Git object storage, but filling the entire virtual disk would still mean storing 1.2 GB in Git, which may exceed ordinary GitHub repository limits or quotas.

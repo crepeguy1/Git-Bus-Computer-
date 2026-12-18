@@ -142,7 +142,7 @@ Use the keyboard terminal for **W/S** to move and **A/D** to turn. View its outp
 
 ## Experimental x86 PC prototype
 
-This separate prototype stores `pc-cpu.bin`, `pc-ram.bin`, and `pc-floppy.img` on `hw-bus`. Its instruction set is intentionally small; it has a minimal reset stub and a BIOS-like INT 13h floppy-read hook, not a complete firmware/BIOS or operating system.
+This separate prototype stores `pc-cpu.bin`, `pc-ram.bin`, and `pc-floppy.img` on `hw-bus`, with sparse 4 KiB hard-disk pages under `pc/disk/`. Its instruction set is intentionally small; it has a minimal reset stub and BIOS-like INT 13h disk-read hooks, not a complete firmware/BIOS or operating system.
 
 The following commands **write commits to `origin/hw-bus`** and initialize/reset the x86 demo images:
 
@@ -153,17 +153,17 @@ python -m pc.run --steps 100 --batch-size 2
 
 Use `--batch-size 1 --trace` to commit and print each instruction separately. Do not run this prototype at the same time as another process that modifies the same bus state.
 
-### Boot a sector from the Git-backed floppy
+### Boot a kernel from the Git-backed hard disk
 
-This demonstration initializes a BIOS-like reset stub, a 1.44 MiB floppy image, a boot sector, and a second-stage program. The boot sector reads sector 2 through the emulator's `INT 13h, AH=02h` hook. The second stage loads a GDT, sets `CR0.PE`, and far-jumps to a 32-bit code descriptor. The runner atomically hands off CPU and RAM state to the IA-32 core; this is one boot-time bridge, not a unified CPU implementation. Initialization resets the x86 demo images and writes to `origin/hw-bus`:
+This demonstration initializes a BIOS-like reset stub, a 1.44 MiB Git-backed floppy image, a boot sector, a second-stage loader, and a tiny protected-mode kernel in the sparse Git-backed hard disk. The boot sector reads floppy sector 2 to `0x7C00`; the second stage reads floppy sector 2 to `0x7E00`, then issues an `INT 13h, AH=02h` read for hard-disk drive `0x80`, CHS `0/0/2` (LBA 1). The Python runner services that guest request by reading the corresponding 512 bytes from sparse disk page 0, resumes the guest, and the loader places the kernel at `0x8000`. The second stage loads a GDT, sets `CR0.PE`, and far-jumps to the kernel. The runner atomically hands off CPU and RAM state to the IA-32 core; this is a narrow boot path, not a unified CPU or PC implementation. Initialization resets the x86 demo images and writes to `origin/hw-bus`:
 
 ```powershell
 python -m pc.run --init-boot-demo
 python -m pc.run --steps 100 --batch-size 100
-python -m pc.run_ia32 --steps 7 --batch-size 7
+python -m pc.run_ia32 --steps 6 --batch-size 6
 ```
 
-The 16-bit runner stops at the protected-mode handoff (23 instructions in this demo). The IA-32 stage halts with `EAX=0x1235` and writes `0x1235` at RAM address `0x300`. For instruction-by-instruction real-mode traces, use `python -m pc.run --steps 100 --batch-size 1 --trace`. The disk hook supports CHS reads from floppy drive 0 only; unsupported requests set the carry flag and an error code. It does not implement a real interrupt vector table or `IRET`.
+The 16-bit runner stops at the protected-mode handoff (31 instructions in this demo). The IA-32 core resumes at the kernel entry loaded from the sparse Git-backed hard disk; it halts with `EAX=0xC0DEF00D` and writes that marker at RAM address `0x300`. For instruction-by-instruction real-mode traces, use `python -m pc.run --steps 100 --batch-size 1 --trace`. The BIOS-like hook supports CHS reads from floppy drive 0 and hard-disk drive `0x80`; unsupported requests set the carry flag and an error code. Hard-disk geometry is 255 heads × 63 sectors per track. The hook does not implement a real interrupt vector table or `IRET`.
 
 ## Run the 32-bit Git-bus CPU test
 
@@ -205,9 +205,9 @@ python -m pc.run_ia32 --steps 100 --batch-size 100 --trace
 
 These commands write to `origin/hw-bus` unless `--repo` and `--branch` point to a separate test bus. The loader only supports raw 32-bit code using instructions implemented by this experimental CPU; it is not a general executable loader or a way to run Halo.
 
-### Boot a test kernel from the Git-backed disk
+### Host-loader kernel smoke test (not a boot path)
 
-This kernel demo stores a 512-byte test image in sector 1 of the sparse Git-backed disk. The boot command reads the image and its entry point from Git, stages it in guest RAM, and starts the IA-32 core; the kernel then enters protected mode, writes `0xC0DEF00D` to RAM at `0x300`, and halts. This uses a small host-side loader, not a PC BIOS or a general disk controller:
+The separate IA-32-only smoke test stores a 512-byte image in the sparse Git-backed disk. Python stages it into RAM and sets the entry point directly. This checks disk persistence and the IA-32 instructions but bypasses guest boot; use the floppy boot demo above for the guest-driven disk-read path.
 
 ```powershell
 python -m pc.run_ia32 --init-kernel-demo

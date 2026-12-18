@@ -50,6 +50,7 @@ int x86_cpu_decode(X86Cpu *cpu, const uint8_t *state, size_t state_size) {
     if (status != X86_STATUS_RUNNING &&
         status != X86_STATUS_HALTED &&
         status != X86_STATUS_HANDOFF &&
+        status != X86_STATUS_DISK_REQUEST &&
         status != X86_STATUS_FAULT) {
         return 0;
     }
@@ -236,7 +237,15 @@ static void bios_int13(
     uint16_t cylinder = (cpu->cx >> 8) | (((uint8_t)cpu->cx & 0xC0u) << 2);
     uint8_t error = 0;
 
-    if (function != 0x02 || drive != 0 || count == 0 || count > 127) {
+    if (function != 0x02 || count == 0 || count > 127) {
+        error = 0x01;
+    } else if (drive == 0x80) {
+        cpu->status = X86_STATUS_DISK_REQUEST;
+        snprintf(trace_out, trace_cap,
+                 "BIOS INT 13h hard disk read pending from CHS %u/%u/%u",
+                 cylinder, head, sector);
+        return;
+    } else if (drive != 0) {
         error = 0x01;
     } else if (cylinder >= 80 || head >= 2 || sector == 0 || sector > 18 ||
                count > 19 - sector) {

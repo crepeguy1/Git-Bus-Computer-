@@ -16,6 +16,7 @@ from pc.run import (
     decode_cpu_extension,
     decode_cpu_state,
     run_batch,
+    initialize_boot_demo,
 )
 from pc.run_ia32 import (
     CPU_CHIP as IA32_CPU_CHIP,
@@ -117,72 +118,63 @@ class GitBusX86IntegrationTests(unittest.TestCase):
                 persisted_cpu,
             )
 
-    def test_boot_sector_reads_second_stage_from_git_floppy(self) -> None:
+    def test_guest_loads_kernel_from_git_hard_disk_after_floppy_boot(self) -> None:
         with tempfile.TemporaryDirectory(prefix="git-ram-pc-boot-test-") as temp_dir:
             motherboard, _ = self.make_motherboard(Path(temp_dir))
-            cpu_state, memory, disk = create_boot_demo_machine()
-            motherboard.commit_chips(
-                {
-                    CPU_CHIP: cpu_state,
-                    RAM_CHIP: memory,
-                    FLOPPY_CHIP: disk,
-                },
-                "[TEST] Initialize floppy boot path",
+            cpu_state, memory, floppy, kernel_sector = create_boot_demo_machine()
+            init_commit = initialize_boot_demo(motherboard)
+            kernel_disk_page = motherboard.git(
+                "show",
+                f"{init_commit}:pc/disk/page-{0:016x}.bin",
             )
-
-            bios_trace, _, cycles, status = run_batch(
-                motherboard, self.runner_path, step_limit=8, trace=True
-            )
-            self.assertIn("BIOS INT 13h read 1 sector(s) from CHS 0/0/1", bios_trace)
-            self.assertEqual((cycles, status), (8, 0))
-            loaded_boot_sector = motherboard.read_chip(
-                RAM_CHIP,
-                fetch_first=False,
-            )[0x7C00:0x7E00]
-            self.assertEqual(loaded_boot_sector, disk[:512])
+            self.assertEqual(kernel_disk_page[512:1024], kernel_sector)
 
             handoff_trace, commit_sha, cycles, status = run_batch(
-                motherboard, self.runner_path, step_limit=15, trace=True
+                motherboard, self.runner_path, step_limit=100, trace=True
             )
+            self.assertIn("BIOS INT 13h read 1 sector(s) from CHS 0/0/1", handoff_trace)
             self.assertIn("BIOS INT 13h read 1 sector(s) from CHS 0/0/2", handoff_trace)
+            self.assertIn("BIOS INT 13h hard disk read pending from CHS 0/0/2", handoff_trace)
+            self.assertIn("Git-backed BIOS INT 13h read 1 sector(s) from HDD", handoff_trace)
             self.assertIn("LGDT", handoff_trace)
             self.assertIn("MOV CR0, AX", handoff_trace)
             self.assertIn("PROTECTED-MODE HANDOFF", handoff_trace)
-            self.assertEqual((cycles, status), (23, 2))
+            self.assertEqual((cycles, status), (31, 2))
 
             persisted_cpu = bytes(motherboard.read_chip(CPU_CHIP))
             registers, persisted_cycles, persisted_status = decode_cpu_state(persisted_cpu)
-            self.assertEqual((persisted_cycles, persisted_status), (23, 2))
+            self.assertEqual((persisted_cycles, persisted_status), (31, 2))
             self.assertEqual(decode_cpu_extension(persisted_cpu)[0], 0x11)
             pc_memory = motherboard.read_chip(RAM_CHIP, fetch_first=False)
-            self.assertEqual(pc_memory[0x7C00:0x7E00], disk[:512])
-            self.assertEqual(pc_memory[0x7E00:0x8000], disk[512:1024])
+            self.assertEqual(pc_memory[0x7C00:0x7E00], floppy[:512])
+            self.assertEqual(pc_memory[0x7E00:0x8000], floppy[512:1024])
+            self.assertEqual(pc_memory[0x8000:0x8200], kernel_sector)
 
             ia32_cpu = bytes(motherboard.read_chip(IA32_CPU_CHIP, fetch_first=False))
             ia32_registers, ia32_eip, _, ia32_cycles, ia32_status = decode_ia32_cpu_state(
                 ia32_cpu
             )
-            self.assertEqual((ia32_eip, ia32_cycles, ia32_status), (0x7E40, 23, 0))
+            self.assertEqual((ia32_eip, ia32_cycles, ia32_status), (0x8000, 31, 0))
             self.assertEqual(ia32_registers[0], 0x11)
 
             protected_trace, commit_sha, cycles, status = run_ia32_batch(
                 motherboard,
                 self.ia32_runner_path,
-                step_limit=7,
+                step_limit=6,
                 trace=True,
             )
             self.assertIn("MOV segment[1]", protected_trace)
-            self.assertEqual((cycles, status), (30, IA32_STATUS_HALTED))
+            self.assertEqual((cycles, status), (37, IA32_STATUS_HALTED))
             persisted_ia32 = bytes(motherboard.read_chip(IA32_CPU_CHIP))
-            self.assertEqual(decode_ia32_cpu_state(persisted_ia32)[0][0], 0x1235)
+            self.assertEqual(decode_ia32_cpu_state(persisted_ia32)[0][0], 0xC0DEF00D)
             guest_ram_page = motherboard.git(
                 "show",
                 f"{commit_sha}:pc/ram/page-{0:016x}.bin",
             )
-            self.assertEqual(guest_ram_page[0x300:0x304], b"\x35\x12\x00\x00")
+            self.assertEqual(guest_ram_page[0x300:0x304], b"\x0D\xF0\xDE\xC0")
             self.assertEqual(
                 motherboard.git("show", f"{commit_sha}:pc-floppy.img"),
-                disk,
+                floppy,
             )
 
 

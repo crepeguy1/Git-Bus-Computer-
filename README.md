@@ -136,7 +136,7 @@ Use **W/S** to move and **A/D** to turn. View the output with `gpu/index.html`. 
 
 ### Experimental Git-Bus x86 PC Core
 
-The x86 experiment is integrated with the same `hw-bus` branch, independently of the original 8-bit CPU. It stores a 54-byte x86 register image in `pc-cpu.bin`, 1 MiB of real-mode memory in `pc-ram.bin`, and a 1.44 MiB floppy image in `pc-floppy.img`. The boot demo reads a second-stage sector from the Git-backed floppy, makes a narrow GDT/CR0.PE transition, and atomically hands CPU and RAM state to the separate 32-bit IA-32 core.
+The x86 experiment is integrated with the same `hw-bus` branch, independently of the original 8-bit CPU. It stores a 54-byte x86 register image in `pc-cpu.bin`, 1 MiB of real-mode memory in `pc-ram.bin`, and a 1.44 MiB floppy image in `pc-floppy.img`. The boot sector loads a second stage; that guest code requests a kernel sector through the emulated disk-read hook, enters protected mode, and hands CPU and RAM state to the separate 32-bit IA-32 core.
 
 This is a limited one-way boot-time bridge, not a unified CPU or complete BIOS/bootable PC. The emulator still lacks general PC peripherals, paging, interrupts, most x86 instructions, a compatible operating system, and game compatibility.
 
@@ -144,7 +144,7 @@ This is a limited one-way boot-time bridge, not a unified CPU or complete BIOS/b
 
 `pc/hardware_profile.py` records the minimum target for the 2003 Windows PC release of Halo: 32-bit x86 (Pentium II/Athlon class), 128 MiB RAM, 1.2 GB disk, and a 32 MiB T&L-capable DirectX 8.1-era GPU. `pc/sparse_device.py` provides sparse Git-backed RAM and disk at those capacities. A separate [32-bit x86 CPU prototype](pc/ia32_cpu.c) now supports a minimal GDT-based protected-mode transition alongside common register, memory, branch, and stack operations. It is not a compatible PC emulator: paging, interrupts, most x86 instructions, BIOS, the required operating system, and GPU are still missing. See the [hardware specification](docs/spec.md) for details.
 
-A small protected-mode test kernel can now be stored in the Git-backed disk, loaded into guest RAM, and executed by the IA-32 subset. Its loader is host-side test firmware, not a PC BIOS or operating-system boot path. See the [usage guide](docs/usage.md) for commands and current limitations.
+The boot demo loads its second stage from the Git-backed floppy, then has guest code request the kernel from the sparse Git-backed hard disk through the emulated BIOS disk interface. It runs that tiny kernel after a protected-mode handoff; this is a narrow demonstration, not an operating-system boot path. See the [usage guide](docs/usage.md) for commands and current limitations.
 
 The demo commands below write to `origin/hw-bus`. Run them only when that remote branch is the one you intend to change:
 ```bash
@@ -159,11 +159,11 @@ python -m pc.run --steps 4 --batch-size 1 --trace
 
 ```
 
-To demonstrate floppy boot, the protected-mode handoff, and IA-32 continuation instead:
+To demonstrate floppy boot, guest loading of the kernel sector, protected-mode handoff, and IA-32 execution:
 ```bash
 python -m pc.run --init-boot-demo
 python -m pc.run --steps 100 --batch-size 100
-python -m pc.run_ia32 --steps 7 --batch-size 7
+python -m pc.run_ia32 --steps 6 --batch-size 6
 ```
 
 Run the local-remote end-to-end integration test and existing tests with:

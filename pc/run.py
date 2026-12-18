@@ -1,11 +1,12 @@
 import argparse
 import os
+import re
 import struct
 import subprocess
 import tempfile
 from pathlib import Path
 
-from pc.hardware_profile import RAM_CAPACITY_BYTES
+from pc.hardware_profile import DISK_CAPACITY_BYTES, RAM_CAPACITY_BYTES
 from pc.run_ia32 import CPU_CHIP as IA32_CPU_CHIP
 from pc.run_ia32 import encode_cpu_state as encode_ia32_cpu_state
 from pc.sparse_device import GitSparseDevice
@@ -20,7 +21,13 @@ CPU_STATE_EXTENSION = struct.Struct("<IIHI")
 STATUS_RUNNING = 0
 STATUS_HALTED = 1
 STATUS_HANDOFF = 2
+STATUS_DISK_REQUEST = 3
 STATUS_FAULT = 0xFF
+DISK_DEVICE = "disk"
+DISK_SECTOR_SIZE = 512
+HDD_HEAD_COUNT = 255
+HDD_SECTORS_PER_TRACK = 63
+HDD_KERNEL_OFFSET = DISK_SECTOR_SIZE
 CPU_CHIP = "pc-cpu.bin"
 RAM_CHIP = "pc-ram.bin"
 FLOPPY_CHIP = "pc-floppy.img"
@@ -39,7 +46,13 @@ def encode_cpu_state(
         raise ValueError("CPU state requires 14 register values")
     if not 0 <= cycles < 1 << 64:
         raise ValueError("cycle count must fit in an unsigned 64-bit integer")
-    if status not in (STATUS_RUNNING, STATUS_HALTED, STATUS_HANDOFF, STATUS_FAULT):
+    if status not in (
+        STATUS_RUNNING,
+        STATUS_HALTED,
+        STATUS_HANDOFF,
+        STATUS_DISK_REQUEST,
+        STATUS_FAULT,
+    ):
         raise ValueError(f"invalid CPU status: {status}")
     if not 0 <= cr0 < 1 << 32 or not 0 <= gdtr_base < 1 << 32:
         raise ValueError("CR0 and GDTR base must fit in unsigned 32-bit integers")
@@ -140,7 +153,7 @@ def create_demo_machine() -> tuple[bytes, bytes]:
     return cpu_state, bytes(memory)
 
 
-def create_boot_demo_machine() -> tuple[bytes, bytes, bytes]:
+def create_boot_demo_machine() -> tuple[bytes, bytes, bytes, bytes]:
     cpu_state, initial_memory = create_demo_machine()
     memory = bytearray(initial_memory)
     memory[0xFFFF0:0xFFFF5] = bytes([0xEA, 0x00, 0x00, 0x00, 0xF0])
@@ -179,25 +192,32 @@ def create_boot_demo_machine() -> tuple[bytes, bytes, bytes]:
     second_stage = bytearray(512)
     real_mode_code = bytes(
         [
+            0xB8, 0x00, 0x00,                   # MOV AX, 0
+            0x8E, 0xC0,                         # MOV ES, AX
+            0xBB, 0x00, 0x80,                   # MOV BX, 0x8000
+            0xB8, 0x01, 0x02,                   # MOV AX, 0x0201
+            0xB9, 0x02, 0x00,                   # MOV CX, 0x0002 (CHS 0/0/2)
+            0xBA, 0x80, 0x00,                   # MOV DX, 0x0080 (hard disk 0)
+            0xCD, 0x13,                         # Read kernel sector from Git-backed disk
+            0x72, 0x13,                         # JC error
             0x0F, 0x01, 0x16, 0x80, 0x7E,       # LGDT [0x7E80]
             0xB8, 0x11, 0x00,                   # MOV AX, 0x11
             0x0F, 0x22, 0xC0,                   # MOV CR0, AX
-            0x66, 0xEA, 0x40, 0x7E, 0, 0, 0x08, 0,  # JMP 0008:00007E40
+            0x66, 0xEA, 0x00, 0x80, 0, 0, 0x08, 0,  # JMP 0008:00008000
+            0xF4,                               # error: HLT
         ]
     )
-    protected_mode_code = bytes(
+    kernel_code = bytes(
         [
             0xB8, 0x10, 0x00, 0x00, 0x00,       # MOV EAX, data selector
             0x8E, 0xD8,                         # MOV DS, AX
             0x8E, 0xD0,                         # MOV SS, AX
-            0xB8, 0x34, 0x12, 0x00, 0x00,       # MOV EAX, 0x1234
-            0x05, 0x01, 0x00, 0x00, 0x00,       # ADD EAX, 1
+            0xB8, 0x0D, 0xF0, 0xDE, 0xC0,       # MOV EAX, 0xC0DEF00D
             0xA3, 0x00, 0x03, 0x00, 0x00,       # MOV [0x300], EAX
             0xF4,                               # HLT
         ]
     )
     second_stage[:len(real_mode_code)] = real_mode_code
-    second_stage[0x40:0x40 + len(protected_mode_code)] = protected_mode_code
     second_stage[0x80:0x85] = bytes([0x17, 0x00, 0x90, 0x7E, 0x00])
     _write_x86_descriptor(second_stage, 0x98, 0, 0xFFFFF, 0x9A, 0xC0)
     _write_x86_descriptor(second_stage, 0xA0, 0, 0xFFFFF, 0x92, 0xC0)
@@ -205,7 +225,26 @@ def create_boot_demo_machine() -> tuple[bytes, bytes, bytes]:
     disk = bytearray(FLOPPY_IMAGE_SIZE)
     disk[:512] = boot_sector
     disk[512:1024] = second_stage
-    return cpu_state, bytes(memory), bytes(disk)
+    kernel_sector = bytearray(DISK_SECTOR_SIZE)
+    kernel_sector[:len(kernel_code)] = kernel_code
+    return cpu_state, bytes(memory), bytes(disk), bytes(kernel_sector)
+
+
+def initialize_boot_demo(motherboard: GitMotherboard) -> str:
+    cpu_state, memory, floppy, kernel_sector = create_boot_demo_machine()
+    hdd = GitSparseDevice(motherboard, DISK_DEVICE, DISK_CAPACITY_BYTES)
+    hdd.write(HDD_KERNEL_OFFSET, kernel_sector)
+    commit = hdd.commit(
+        "[PC BIOS] INITIALIZE Git-backed floppy and hard-disk boot demo",
+        {
+            CPU_CHIP: cpu_state,
+            RAM_CHIP: memory,
+            FLOPPY_CHIP: floppy,
+        },
+    )
+    if commit is None:
+        raise RuntimeError("PC boot demo initialization produced no Git changes")
+    return commit
 
 
 def _write_x86_descriptor(
@@ -253,6 +292,77 @@ def build_runner(output_path: Path) -> None:
         print(result.stderr, end="")
 
 
+def _service_hdd_read(
+    cpu_state: bytes,
+    memory: bytearray,
+    disk: GitSparseDevice,
+) -> tuple[bytes, str]:
+    registers, cycles, status = decode_cpu_state(cpu_state)
+    if status != STATUS_DISK_REQUEST:
+        raise ValueError("CPU state does not contain a pending hard-disk read")
+
+    ax, cx, dx, bx = registers[:4]
+    es = registers[11]
+    function = ax >> 8
+    count = ax & 0xFF
+    sector = cx & 0x3F
+    head = (dx >> 8) & 0xFF
+    drive = dx & 0xFF
+    cylinder = (cx >> 8) | ((cx & 0xC0) << 2)
+    error = 0
+    lba = 0
+    destination = ((es << 4) + bx) & 0xFFFFF
+
+    if function != 0x02 or drive != 0x80 or count == 0 or count > 127:
+        error = 0x01
+    elif (
+        cylinder >= 1024
+        or head >= HDD_HEAD_COUNT
+        or sector == 0
+        or sector > HDD_SECTORS_PER_TRACK
+        or count > HDD_SECTORS_PER_TRACK - sector + 1
+    ):
+        error = 0x04
+    else:
+        lba = (
+            (cylinder * HDD_HEAD_COUNT + head) * HDD_SECTORS_PER_TRACK
+            + sector
+            - 1
+        )
+        byte_count = count * DISK_SECTOR_SIZE
+        if lba + count > DISK_CAPACITY_BYTES // DISK_SECTOR_SIZE:
+            error = 0x04
+        elif bx + byte_count > 0x10000 or destination + byte_count > RAM_IMAGE_SIZE:
+            error = 0x09
+        else:
+            data = disk.read(lba * DISK_SECTOR_SIZE, byte_count)
+            memory[destination:destination + byte_count] = data
+
+    updated_registers = list(registers)
+    updated_registers[0] = (error << 8) if error else count
+    if error:
+        updated_registers[13] |= 0x0001
+        trace = f"Git-backed BIOS INT 13h hard disk read failed (AH=0x{error:02X})"
+    else:
+        updated_registers[13] &= 0xFFFE
+        trace = (
+            f"Git-backed BIOS INT 13h read {count} sector(s) from HDD "
+            f"CHS {cylinder}/{head}/{sector} (LBA {lba})"
+        )
+
+    cr0, gdtr_base, gdtr_limit, handoff_eip = decode_cpu_extension(cpu_state)
+    updated_cpu = encode_cpu_state(
+        tuple(updated_registers),
+        cycles,
+        status=STATUS_RUNNING,
+        cr0=cr0,
+        gdtr_base=gdtr_base,
+        gdtr_limit=gdtr_limit,
+        handoff_eip=handoff_eip,
+    )
+    return updated_cpu, trace
+
+
 def run_batch(
     motherboard: GitMotherboard,
     runner_path: Path,
@@ -279,19 +389,49 @@ def run_batch(
         ram_path.write_bytes(memory)
         disk_path.write_bytes(disk)
 
-        command = [
-            str(runner_path),
-            str(cpu_path),
-            str(ram_path),
-            str(disk_path),
-            str(step_limit),
-        ]
-        if trace:
-            command.append("--trace")
-        try:
-            result = subprocess.run(command, capture_output=True, text=True, check=True)
-        except subprocess.CalledProcessError as exc:
-            raise RuntimeError(f"x86 runner failed:\n{exc.stderr}") from exc
+        outputs = []
+        executed_total = 0
+        hdd = None
+        while executed_total < step_limit:
+            remaining = step_limit - executed_total
+            command = [
+                str(runner_path),
+                str(cpu_path),
+                str(ram_path),
+                str(disk_path),
+                str(remaining),
+            ]
+            if trace:
+                command.append("--trace")
+            try:
+                result = subprocess.run(command, capture_output=True, text=True, check=True)
+            except subprocess.CalledProcessError as exc:
+                raise RuntimeError(f"x86 runner failed:\n{exc.stderr}") from exc
+            outputs.append(result.stdout)
+
+            match = re.search(r"executed=(\d+)", result.stdout)
+            if match is None:
+                raise RuntimeError("x86 runner did not report its executed instruction count")
+            executed = int(match.group(1))
+            if executed > remaining:
+                raise RuntimeError("x86 runner exceeded its instruction limit")
+            executed_total += executed
+
+            updated_cpu = cpu_path.read_bytes()
+            registers, cycles, status = decode_cpu_state(updated_cpu)
+            if status != STATUS_DISK_REQUEST:
+                break
+            if executed == 0:
+                raise RuntimeError("x86 runner requested disk I/O without executing an instruction")
+            if hdd is None:
+                hdd = GitSparseDevice(motherboard, DISK_DEVICE, DISK_CAPACITY_BYTES)
+            updated_memory = bytearray(ram_path.read_bytes())
+            updated_cpu, disk_trace = _service_hdd_read(updated_cpu, updated_memory, hdd)
+            cpu_path.write_bytes(updated_cpu)
+            ram_path.write_bytes(updated_memory)
+            outputs.append(disk_trace + "\n")
+            if executed_total >= step_limit:
+                break
 
         updated_cpu = cpu_path.read_bytes()
         updated_memory = ram_path.read_bytes()
@@ -323,7 +463,7 @@ def run_batch(
             {CPU_CHIP: updated_cpu, RAM_CHIP: updated_memory},
             message,
         )
-    return result.stdout, commit, cycles, status
+    return "".join(outputs), commit, cycles, status
 
 
 def main() -> None:
@@ -334,7 +474,7 @@ def main() -> None:
     parser.add_argument(
         "--init-boot-demo",
         action="store_true",
-        help="Initialize a boot sector and second-stage program on the Git floppy",
+        help="Initialize a floppy bootloader and Git-backed hard-disk kernel",
     )
     parser.add_argument("--steps", type=int, default=0, help="Maximum instructions to execute")
     parser.add_argument(
@@ -370,11 +510,12 @@ def main() -> None:
         )
         print(f"Initialized x86 demo on origin/{args.branch} [{commit[:7]}]")
     if args.init_boot_demo:
-        cpu_state, memory, disk = create_boot_demo_machine()
-        commit = motherboard.commit_chips(
-            {CPU_CHIP: cpu_state, RAM_CHIP: memory, FLOPPY_CHIP: disk},
-            f"[PC BIOS] INITIALIZE Git-backed floppy boot demo",
+        print(
+            f"Writing PC boot images to origin/{args.branch} "
+            "(CPU, RAM, floppy, sparse HDD kernel sector)...",
+            flush=True,
         )
+        commit = initialize_boot_demo(motherboard)
         print(f"Initialized x86 boot demo on origin/{args.branch} [{commit[:7]}]")
 
     if args.steps == 0:
