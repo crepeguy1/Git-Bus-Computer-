@@ -23,6 +23,7 @@ STATUS_HALTED = 1
 STATUS_HANDOFF = 2
 STATUS_DISK_REQUEST = 3
 STATUS_FAULT = 0xFF
+BIOS_DISK_VECTOR = 0xF1
 DISK_DEVICE = "disk"
 DISK_SECTOR_SIZE = 512
 HDD_HEAD_COUNT = 255
@@ -159,6 +160,7 @@ def create_boot_demo_machine() -> tuple[bytes, bytes, bytes, bytes]:
     memory[0xFFFF0:0xFFFF5] = bytes([0xEA, 0x00, 0x00, 0x00, 0xF0])
     bios = bytes(
         [
+            0xBC, 0x00, 0x7C,       # MOV SP, 0x7C00
             0xB8, 0x00, 0x00,       # MOV AX, 0
             0x8E, 0xC0,             # MOV ES, AX
             0xBB, 0x00, 0x7C,       # MOV BX, 0x7C00
@@ -172,6 +174,10 @@ def create_boot_demo_machine() -> tuple[bytes, bytes, bytes, bytes]:
         ]
     )
     memory[0xF0000:0xF0000 + len(bios)] = bios
+    memory[0xF0100:0xF0103] = bytes(
+        [0xCD, BIOS_DISK_VECTOR, 0xCF]  # BIOS disk hypercall; IRET
+    )
+    struct.pack_into("<HH", memory, 0x13 * 4, 0x0100, 0xF000)
 
     boot_sector = bytearray(512)
     boot_sector[:27] = bytes(
@@ -340,15 +346,21 @@ def _service_hdd_read(
 
     updated_registers = list(registers)
     updated_registers[0] = (error << 8) if error else count
+    return_flags_offset = (registers[4] + 4) & 0xFFFF
+    return_flags_address = ((registers[10] << 4) + return_flags_offset) & 0xFFFFF
+    return_flags = struct.unpack_from("<H", memory, return_flags_address)[0]
     if error:
         updated_registers[13] |= 0x0001
+        return_flags |= 0x0001
         trace = f"Git-backed BIOS INT 13h hard disk read failed (AH=0x{error:02X})"
     else:
         updated_registers[13] &= 0xFFFE
+        return_flags &= 0xFFFE
         trace = (
             f"Git-backed BIOS INT 13h read {count} sector(s) from HDD "
             f"CHS {cylinder}/{head}/{sector} (LBA {lba})"
         )
+    struct.pack_into("<H", memory, return_flags_address, return_flags)
 
     cr0, gdtr_base, gdtr_limit, handoff_eip = decode_cpu_extension(cpu_state)
     updated_cpu = encode_cpu_state(

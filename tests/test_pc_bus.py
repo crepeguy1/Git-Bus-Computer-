@@ -139,11 +139,11 @@ class GitBusX86IntegrationTests(unittest.TestCase):
             self.assertIn("LGDT", handoff_trace)
             self.assertIn("MOV CR0, AX", handoff_trace)
             self.assertIn("PROTECTED-MODE HANDOFF", handoff_trace)
-            self.assertEqual((cycles, status), (31, 2))
+            self.assertEqual((cycles, status), (38, 2))
 
             persisted_cpu = bytes(motherboard.read_chip(CPU_CHIP))
             registers, persisted_cycles, persisted_status = decode_cpu_state(persisted_cpu)
-            self.assertEqual((persisted_cycles, persisted_status), (31, 2))
+            self.assertEqual((persisted_cycles, persisted_status), (38, 2))
             self.assertEqual(decode_cpu_extension(persisted_cpu)[0], 0x11)
             pc_memory = motherboard.read_chip(RAM_CHIP, fetch_first=False)
             self.assertEqual(pc_memory[0x7C00:0x7E00], floppy[:512])
@@ -154,7 +154,7 @@ class GitBusX86IntegrationTests(unittest.TestCase):
             ia32_registers, ia32_eip, _, ia32_cycles, ia32_status = decode_ia32_cpu_state(
                 ia32_cpu
             )
-            self.assertEqual((ia32_eip, ia32_cycles, ia32_status), (0x8000, 31, 0))
+            self.assertEqual((ia32_eip, ia32_cycles, ia32_status), (0x8000, 38, 0))
             self.assertEqual(ia32_registers[0], 0x11)
 
             protected_trace, commit_sha, cycles, status = run_ia32_batch(
@@ -164,7 +164,7 @@ class GitBusX86IntegrationTests(unittest.TestCase):
                 trace=True,
             )
             self.assertIn("MOV segment[1]", protected_trace)
-            self.assertEqual((cycles, status), (37, IA32_STATUS_HALTED))
+            self.assertEqual((cycles, status), (44, IA32_STATUS_HALTED))
             persisted_ia32 = bytes(motherboard.read_chip(IA32_CPU_CHIP))
             self.assertEqual(decode_ia32_cpu_state(persisted_ia32)[0][0], 0xC0DEF00D)
             guest_ram_page = motherboard.git(

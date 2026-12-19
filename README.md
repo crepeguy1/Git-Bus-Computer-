@@ -144,7 +144,7 @@ This is a limited one-way boot-time bridge, not a unified CPU or complete BIOS/b
 
 `pc/hardware_profile.py` records the minimum target for the 2003 Windows PC release of Halo: 32-bit x86 (Pentium II/Athlon class), 128 MiB RAM, 1.2 GB disk, and a 32 MiB T&L-capable DirectX 8.1-era GPU. `pc/sparse_device.py` provides sparse Git-backed RAM and disk at those capacities. A separate [32-bit x86 CPU prototype](pc/ia32_cpu.c) now supports a minimal GDT-based protected-mode transition alongside common register, memory, branch, and stack operations. It is not a compatible PC emulator: paging, interrupts, most x86 instructions, BIOS, the required operating system, and GPU are still missing. See the [hardware specification](docs/spec.md) for details.
 
-The boot demo loads its second stage from the Git-backed floppy, then has guest code request the kernel from the sparse Git-backed hard disk through the emulated BIOS disk interface. It runs that tiny kernel after a protected-mode handoff; this is a narrow demonstration, not an operating-system boot path. See the [usage guide](docs/usage.md) for commands and current limitations.
+The boot demo loads its second stage from the Git-backed floppy, then has guest code request the kernel from the sparse Git-backed hard disk through an IVT-dispatched BIOS handler. Real-mode `INT`/`IRET` and flag-stack operations are implemented for this path; the handler still uses a private host-assisted disk-service trap. It runs a tiny kernel after a protected-mode handoff, not a full operating system. See the [usage guide](docs/usage.md) for commands and current limitations.
 
 The demo commands below write to `origin/hw-bus`. Run them only when that remote branch is the one you intend to change:
 ```bash

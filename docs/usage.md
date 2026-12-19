@@ -163,7 +163,7 @@ python -m pc.run --steps 100 --batch-size 100
 python -m pc.run_ia32 --steps 6 --batch-size 6
 ```
 
-The 16-bit runner stops at the protected-mode handoff (31 instructions in this demo). The IA-32 core resumes at the kernel entry loaded from the sparse Git-backed hard disk; it halts with `EAX=0xC0DEF00D` and writes that marker at RAM address `0x300`. For instruction-by-instruction real-mode traces, use `python -m pc.run --steps 100 --batch-size 1 --trace`. The BIOS-like hook supports CHS reads from floppy drive 0 and hard-disk drive `0x80`; unsupported requests set the carry flag and an error code. Hard-disk geometry is 255 heads × 63 sectors per track. The hook does not implement a real interrupt vector table or `IRET`.
+The 16-bit runner stops at the protected-mode handoff (38 instructions in this demo). Real-mode software interrupts dispatch through the IVT; `PUSHF`, `POPF`, and `IRET` support the interrupt frame. The demo BIOS handler at `F000:0100` invokes the emulator's private `INT F1` disk-service trap and returns with `IRET`. It supports CHS reads from floppy drive 0 and hard-disk drive `0x80`; unsupported requests set the carry flag and an error code. Hard-disk geometry is 255 heads × 63 sectors per track. This is a minimal BIOS path, not general BIOS or PC compatibility. The IA-32 core resumes at the kernel entry loaded from the sparse Git-backed hard disk; it halts with `EAX=0xC0DEF00D` and writes that marker at RAM address `0x300`. For instruction-by-instruction real-mode traces, use `python -m pc.run --steps 100 --batch-size 1 --trace`.
 
 ## Run the 32-bit Git-bus CPU test
 

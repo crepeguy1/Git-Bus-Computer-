@@ -28,6 +28,22 @@ static void write_u32_le(uint8_t *bytes, uint32_t value) {
     bytes[3] = (uint8_t)(value >> 24);
 }
 
+static void push16(X86Cpu *cpu, uint8_t *memory, uint16_t value) {
+    cpu->sp = (uint16_t)(cpu->sp - 2);
+    write_u16_le(
+        memory + x86_physical_address(cpu->ss, cpu->sp),
+        value
+    );
+}
+
+static uint16_t pop16(X86Cpu *cpu, const uint8_t *memory) {
+    uint16_t value = read_u16_le(
+        memory + x86_physical_address(cpu->ss, cpu->sp)
+    );
+    cpu->sp = (uint16_t)(cpu->sp + 2);
+    return value;
+}
+
 uint32_t x86_physical_address(uint16_t segment, uint16_t offset) {
     return (((uint32_t)segment << 4) + offset) & X86_ADDRESS_MASK;
 }
@@ -123,6 +139,54 @@ static uint16_t *register16(X86Cpu *cpu, uint8_t index) {
     }
 }
 
+static uint16_t register16_value(const X86Cpu *cpu, uint8_t index) {
+    switch (index & 7) {
+        case 0: return cpu->ax;
+        case 1: return cpu->cx;
+        case 2: return cpu->dx;
+        case 3: return cpu->bx;
+        case 4: return cpu->sp;
+        case 5: return cpu->bp;
+        case 6: return cpu->si;
+        default: return cpu->di;
+    }
+}
+
+static uint8_t register8_value(const X86Cpu *cpu, uint8_t index) {
+    uint16_t value;
+    switch (index & 7) {
+        case 0: value = cpu->ax; break;
+        case 1: value = cpu->cx; break;
+        case 2: value = cpu->dx; break;
+        case 3: value = cpu->bx; break;
+        case 4: value = cpu->ax >> 8; break;
+        case 5: value = cpu->cx >> 8; break;
+        case 6: value = cpu->dx >> 8; break;
+        default: value = cpu->bx >> 8; break;
+    }
+    return (uint8_t)value;
+}
+
+static void set_register8(X86Cpu *cpu, uint8_t index, uint8_t value) {
+    uint16_t *word;
+    int high_byte = 0;
+    switch (index & 7) {
+        case 0: word = &cpu->ax; break;
+        case 1: word = &cpu->cx; break;
+        case 2: word = &cpu->dx; break;
+        case 3: word = &cpu->bx; break;
+        case 4: word = &cpu->ax; high_byte = 1; break;
+        case 5: word = &cpu->cx; high_byte = 1; break;
+        case 6: word = &cpu->dx; high_byte = 1; break;
+        default: word = &cpu->bx; high_byte = 1; break;
+    }
+    if (high_byte) {
+        *word = (uint16_t)((*word & 0x00FF) | ((uint16_t)value << 8));
+    } else {
+        *word = (uint16_t)((*word & 0xFF00) | value);
+    }
+}
+
 static uint16_t *segment16(X86Cpu *cpu, uint8_t index) {
     switch (index & 3) {
         case 0: return &cpu->es;
@@ -175,6 +239,173 @@ static uint32_t fetch32(X86Cpu *cpu, const uint8_t *memory) {
     return (uint32_t)low | ((uint32_t)fetch16(cpu, memory) << 16);
 }
 
+typedef struct {
+    uint8_t is_register;
+    uint8_t register_index;
+    uint16_t segment;
+    uint16_t offset;
+} X86Rm16;
+
+static X86Rm16 decode_rm16(
+    X86Cpu *cpu,
+    const uint8_t *memory,
+    uint8_t modrm,
+    int segment_override
+) {
+    uint8_t mod = modrm >> 6;
+    uint8_t rm = modrm & 7;
+    X86Rm16 operand = {0};
+    if (mod == 3) {
+        operand.is_register = 1;
+        operand.register_index = rm;
+        return operand;
+    }
+
+    uint16_t base = 0;
+    int uses_bp = 0;
+    switch (rm) {
+        case 0:
+            base = (uint16_t)(cpu->bx + cpu->si);
+            break;
+        case 1:
+            base = (uint16_t)(cpu->bx + cpu->di);
+            break;
+        case 2:
+            base = (uint16_t)(cpu->bp + cpu->si);
+            uses_bp = 1;
+            break;
+        case 3:
+            base = (uint16_t)(cpu->bp + cpu->di);
+            uses_bp = 1;
+            break;
+        case 4:
+            base = cpu->si;
+            break;
+        case 5:
+            base = cpu->di;
+            break;
+        case 6:
+            if (mod == 0) {
+                operand.offset = fetch16(cpu, memory);
+            } else {
+                base = cpu->bp;
+                uses_bp = 1;
+            }
+            break;
+        default:
+            base = cpu->bx;
+            break;
+    }
+
+    if (!(mod == 0 && rm == 6)) {
+        operand.offset = base;
+        if (mod == 1) {
+            operand.offset = (uint16_t)(
+                operand.offset + (int8_t)fetch8(cpu, memory)
+            );
+        } else if (mod == 2) {
+            operand.offset = (uint16_t)(operand.offset + fetch16(cpu, memory));
+        }
+    }
+    operand.segment = segment_override >= 0
+        ? *segment16(cpu, (uint8_t)segment_override)
+        : (uses_bp ? cpu->ss : cpu->ds);
+    return operand;
+}
+
+static uint16_t read_segment16(
+    const uint8_t *memory,
+    uint16_t segment,
+    uint16_t offset
+);
+
+static uint16_t read_rm16(
+    const X86Cpu *cpu,
+    const uint8_t *memory,
+    X86Rm16 operand
+) {
+    if (operand.is_register) {
+        return register16_value(cpu, operand.register_index);
+    }
+    return read_segment16(memory, operand.segment, operand.offset);
+}
+
+static uint16_t read_segment16(
+    const uint8_t *memory,
+    uint16_t segment,
+    uint16_t offset
+) {
+    uint32_t low_address = x86_physical_address(segment, offset);
+    uint32_t high_address = x86_physical_address(segment, (uint16_t)(offset + 1));
+    return (uint16_t)(memory[low_address] | ((uint16_t)memory[high_address] << 8));
+}
+
+static uint8_t read_segment8(
+    const uint8_t *memory,
+    uint16_t segment,
+    uint16_t offset
+) {
+    return memory[x86_physical_address(segment, offset)];
+}
+
+static void write_segment8(
+    uint8_t *memory,
+    uint16_t segment,
+    uint16_t offset,
+    uint8_t value
+) {
+    memory[x86_physical_address(segment, offset)] = value;
+}
+
+static void write_segment16(
+    uint8_t *memory,
+    uint16_t segment,
+    uint16_t offset,
+    uint16_t value
+) {
+    uint32_t low_address = x86_physical_address(segment, offset);
+    uint32_t high_address = x86_physical_address(segment, (uint16_t)(offset + 1));
+    memory[low_address] = (uint8_t)value;
+    memory[high_address] = (uint8_t)(value >> 8);
+}
+
+static void write_rm16(
+    X86Cpu *cpu,
+    uint8_t *memory,
+    X86Rm16 operand,
+    uint16_t value
+) {
+    if (operand.is_register) {
+        *register16(cpu, operand.register_index) = value;
+        return;
+    }
+    write_segment16(memory, operand.segment, operand.offset, value);
+}
+
+static uint8_t read_rm8(
+    const X86Cpu *cpu,
+    const uint8_t *memory,
+    X86Rm16 operand
+) {
+    if (operand.is_register) {
+        return register8_value(cpu, operand.register_index);
+    }
+    return memory[x86_physical_address(operand.segment, operand.offset)];
+}
+
+static void write_rm8(
+    X86Cpu *cpu,
+    uint8_t *memory,
+    X86Rm16 operand,
+    uint8_t value
+) {
+    if (operand.is_register) {
+        set_register8(cpu, operand.register_index, value);
+    } else {
+        memory[x86_physical_address(operand.segment, operand.offset)] = value;
+    }
+}
+
 static void set_szp(X86Cpu *cpu, uint16_t result) {
     cpu->flags &= (uint16_t)~(X86_FLAG_SIGN | X86_FLAG_ZERO | X86_FLAG_PARITY);
     if (result == 0) cpu->flags |= X86_FLAG_ZERO;
@@ -188,29 +419,324 @@ static void set_szp(X86Cpu *cpu, uint16_t result) {
     if ((ones & 1) == 0) cpu->flags |= X86_FLAG_PARITY;
 }
 
-static void add_ax_imm16(X86Cpu *cpu, uint16_t immediate) {
-    uint16_t old = cpu->ax;
-    uint32_t wide = (uint32_t)old + immediate;
-    uint16_t result = (uint16_t)wide;
+static void set_szp8(X86Cpu *cpu, uint8_t result) {
+    cpu->flags &= (uint16_t)~(X86_FLAG_SIGN | X86_FLAG_ZERO | X86_FLAG_PARITY);
+    if (result == 0) cpu->flags |= X86_FLAG_ZERO;
+    if (result & 0x80) cpu->flags |= X86_FLAG_SIGN;
 
-    cpu->flags &= (uint16_t)~(X86_FLAG_CARRY | X86_FLAG_AUX | X86_FLAG_OVERFLOW);
-    if (wide > 0xFFFF) cpu->flags |= X86_FLAG_CARRY;
-    if ((old ^ immediate ^ result) & 0x0010) cpu->flags |= X86_FLAG_AUX;
-    if ((~(old ^ immediate) & (old ^ result)) & 0x8000) cpu->flags |= X86_FLAG_OVERFLOW;
-    cpu->ax = result;
+    uint8_t ones = 0;
+    for (uint8_t bit = 0; bit < 8; ++bit) {
+        ones += (result >> bit) & 1;
+    }
+    if ((ones & 1) == 0) cpu->flags |= X86_FLAG_PARITY;
+}
+
+typedef enum {
+    X86_ALU_ADD,
+    X86_ALU_OR,
+    X86_ALU_AND,
+    X86_ALU_SUB,
+    X86_ALU_XOR,
+    X86_ALU_CMP,
+    X86_ALU_TEST
+} X86AluOperation;
+
+static uint16_t execute_alu16(
+    X86Cpu *cpu,
+    X86AluOperation operation,
+    uint16_t left,
+    uint16_t right
+) {
+    uint16_t result;
+    cpu->flags &= (uint16_t)~(
+        X86_FLAG_CARRY | X86_FLAG_PARITY | X86_FLAG_AUX |
+        X86_FLAG_ZERO | X86_FLAG_SIGN | X86_FLAG_OVERFLOW
+    );
+
+    switch (operation) {
+        case X86_ALU_ADD: {
+            uint32_t wide = (uint32_t)left + right;
+            result = (uint16_t)wide;
+            if (wide > 0xFFFFu) cpu->flags |= X86_FLAG_CARRY;
+            if ((left ^ right ^ result) & 0x0010) cpu->flags |= X86_FLAG_AUX;
+            if ((~(left ^ right) & (left ^ result)) & 0x8000) {
+                cpu->flags |= X86_FLAG_OVERFLOW;
+            }
+            break;
+        }
+        case X86_ALU_SUB:
+        case X86_ALU_CMP:
+            result = (uint16_t)(left - right);
+            if (left < right) cpu->flags |= X86_FLAG_CARRY;
+            if ((left ^ right ^ result) & 0x0010) cpu->flags |= X86_FLAG_AUX;
+            if (((left ^ right) & (left ^ result)) & 0x8000) {
+                cpu->flags |= X86_FLAG_OVERFLOW;
+            }
+            break;
+        case X86_ALU_OR:
+            result = (uint16_t)(left | right);
+            break;
+        case X86_ALU_AND:
+        case X86_ALU_TEST:
+            result = (uint16_t)(left & right);
+            break;
+        case X86_ALU_XOR:
+            result = (uint16_t)(left ^ right);
+            break;
+        default:
+            result = 0;
+            break;
+    }
+
     set_szp(cpu, result);
+    return result;
+}
+
+static uint8_t execute_alu8(
+    X86Cpu *cpu,
+    X86AluOperation operation,
+    uint8_t left,
+    uint8_t right
+) {
+    uint8_t result;
+    cpu->flags &= (uint16_t)~(
+        X86_FLAG_CARRY | X86_FLAG_PARITY | X86_FLAG_AUX |
+        X86_FLAG_ZERO | X86_FLAG_SIGN | X86_FLAG_OVERFLOW
+    );
+
+    switch (operation) {
+        case X86_ALU_ADD: {
+            uint16_t wide = (uint16_t)left + right;
+            result = (uint8_t)wide;
+            if (wide > 0xFFu) cpu->flags |= X86_FLAG_CARRY;
+            if ((left ^ right ^ result) & 0x10) cpu->flags |= X86_FLAG_AUX;
+            if ((~(left ^ right) & (left ^ result)) & 0x80) {
+                cpu->flags |= X86_FLAG_OVERFLOW;
+            }
+            break;
+        }
+        case X86_ALU_SUB:
+        case X86_ALU_CMP:
+            result = (uint8_t)(left - right);
+            if (left < right) cpu->flags |= X86_FLAG_CARRY;
+            if ((left ^ right ^ result) & 0x10) cpu->flags |= X86_FLAG_AUX;
+            if (((left ^ right) & (left ^ result)) & 0x80) {
+                cpu->flags |= X86_FLAG_OVERFLOW;
+            }
+            break;
+        case X86_ALU_OR:
+            result = (uint8_t)(left | right);
+            break;
+        case X86_ALU_AND:
+        case X86_ALU_TEST:
+            result = (uint8_t)(left & right);
+            break;
+        case X86_ALU_XOR:
+            result = (uint8_t)(left ^ right);
+            break;
+        default:
+            result = 0;
+            break;
+    }
+
+    set_szp8(cpu, result);
+    return result;
+}
+
+static const char *alu_operation_name(X86AluOperation operation) {
+    switch (operation) {
+        case X86_ALU_ADD: return "ADD";
+        case X86_ALU_OR: return "OR";
+        case X86_ALU_AND: return "AND";
+        case X86_ALU_SUB: return "SUB";
+        case X86_ALU_XOR: return "XOR";
+        case X86_ALU_CMP: return "CMP";
+        case X86_ALU_TEST: return "TEST";
+        default: return "ALU";
+    }
+}
+
+static int binary_alu_info(
+    uint8_t opcode,
+    X86AluOperation *operation,
+    uint8_t *direction
+) {
+    switch (opcode) {
+        case 0x01: case 0x03:
+            *operation = X86_ALU_ADD;
+            break;
+        case 0x09: case 0x0B:
+            *operation = X86_ALU_OR;
+            break;
+        case 0x21: case 0x23:
+            *operation = X86_ALU_AND;
+            break;
+        case 0x29: case 0x2B:
+            *operation = X86_ALU_SUB;
+            break;
+        case 0x31: case 0x33:
+            *operation = X86_ALU_XOR;
+            break;
+        case 0x39: case 0x3B:
+            *operation = X86_ALU_CMP;
+            break;
+        case 0x85:
+            *operation = X86_ALU_TEST;
+            *direction = 0;
+            return 1;
+        default:
+            return 0;
+    }
+    *direction = opcode & 0x02 ? 1 : 0;
+    return 1;
+}
+
+static int binary_alu8_info(
+    uint8_t opcode,
+    X86AluOperation *operation,
+    uint8_t *direction
+) {
+    switch (opcode) {
+        case 0x00: case 0x02:
+            *operation = X86_ALU_ADD;
+            break;
+        case 0x08: case 0x0A:
+            *operation = X86_ALU_OR;
+            break;
+        case 0x20: case 0x22:
+            *operation = X86_ALU_AND;
+            break;
+        case 0x28: case 0x2A:
+            *operation = X86_ALU_SUB;
+            break;
+        case 0x30: case 0x32:
+            *operation = X86_ALU_XOR;
+            break;
+        case 0x38: case 0x3A:
+            *operation = X86_ALU_CMP;
+            break;
+        case 0x84:
+            *operation = X86_ALU_TEST;
+            *direction = 0;
+            return 1;
+        default:
+            return 0;
+    }
+    *direction = opcode & 0x02 ? 1 : 0;
+    return 1;
+}
+
+static int immediate_alu_operation(
+    uint8_t group,
+    X86AluOperation *operation
+) {
+    switch (group) {
+        case 0: *operation = X86_ALU_ADD; return 1;
+        case 1: *operation = X86_ALU_OR; return 1;
+        case 4: *operation = X86_ALU_AND; return 1;
+        case 5: *operation = X86_ALU_SUB; return 1;
+        case 6: *operation = X86_ALU_XOR; return 1;
+        case 7: *operation = X86_ALU_CMP; return 1;
+        default: return 0;
+    }
+}
+
+static int accumulator_alu8_info(
+    uint8_t opcode,
+    X86AluOperation *operation,
+    int *writes_result
+) {
+    switch (opcode) {
+        case 0x04: *operation = X86_ALU_ADD; break;
+        case 0x0C: *operation = X86_ALU_OR; break;
+        case 0x24: *operation = X86_ALU_AND; break;
+        case 0x2C: *operation = X86_ALU_SUB; break;
+        case 0x34: *operation = X86_ALU_XOR; break;
+        case 0x3C: *operation = X86_ALU_CMP; break;
+        case 0xA8: *operation = X86_ALU_TEST; break;
+        default: return 0;
+    }
+    *writes_result = *operation != X86_ALU_CMP && *operation != X86_ALU_TEST;
+    return 1;
+}
+
+static int is_byte_operand_opcode(uint8_t opcode) {
+    if ((opcode >= 0xB0 && opcode <= 0xB7) ||
+        opcode == 0xA4 || opcode == 0xA6 ||
+        opcode == 0xAA || opcode == 0xAC || opcode == 0xAE) {
+        return 1;
+    }
+    switch (opcode) {
+        case 0x00: case 0x02: case 0x04: case 0x08: case 0x0A: case 0x0C:
+        case 0x20: case 0x22: case 0x24: case 0x28: case 0x2A: case 0x2C:
+        case 0x30: case 0x32: case 0x34: case 0x38: case 0x3A: case 0x3C:
+        case 0x80: case 0x84: case 0x88: case 0x8A: case 0xA8: case 0xC6:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static void execute_binary_alu(
+    X86Cpu *cpu,
+    uint8_t *memory,
+    uint8_t modrm,
+    X86AluOperation operation,
+    uint8_t direction,
+    int segment_override
+) {
+    uint8_t register_index = (modrm >> 3) & 7;
+    X86Rm16 operand = decode_rm16(cpu, memory, modrm, segment_override);
+    uint16_t rm_value = read_rm16(cpu, memory, operand);
+    uint16_t register_value = register16_value(cpu, register_index);
+    uint16_t result;
+
+    if (direction) {
+        result = execute_alu16(cpu, operation, register_value, rm_value);
+        if (operation != X86_ALU_CMP && operation != X86_ALU_TEST) {
+            *register16(cpu, register_index) = result;
+        }
+    } else {
+        result = execute_alu16(cpu, operation, rm_value, register_value);
+        if (operation != X86_ALU_CMP && operation != X86_ALU_TEST) {
+            write_rm16(cpu, memory, operand, result);
+        }
+    }
+}
+
+static void execute_binary_alu8(
+    X86Cpu *cpu,
+    uint8_t *memory,
+    uint8_t modrm,
+    X86AluOperation operation,
+    uint8_t direction,
+    int segment_override
+) {
+    uint8_t register_index = (modrm >> 3) & 7;
+    X86Rm16 operand = decode_rm16(cpu, memory, modrm, segment_override);
+    uint8_t rm_value = read_rm8(cpu, memory, operand);
+    uint8_t register_value = register8_value(cpu, register_index);
+    uint8_t result;
+
+    if (direction) {
+        result = execute_alu8(cpu, operation, register_value, rm_value);
+        if (operation != X86_ALU_CMP && operation != X86_ALU_TEST) {
+            set_register8(cpu, register_index, result);
+        }
+    } else {
+        result = execute_alu8(cpu, operation, rm_value, register_value);
+        if (operation != X86_ALU_CMP && operation != X86_ALU_TEST) {
+            write_rm8(cpu, memory, operand, result);
+        }
+    }
+}
+
+static void add_ax_imm16(X86Cpu *cpu, uint16_t immediate) {
+    cpu->ax = execute_alu16(cpu, X86_ALU_ADD, cpu->ax, immediate);
 }
 
 static void sub_ax_imm16(X86Cpu *cpu, uint16_t immediate) {
-    uint16_t old = cpu->ax;
-    uint16_t result = (uint16_t)(old - immediate);
-
-    cpu->flags &= (uint16_t)~(X86_FLAG_CARRY | X86_FLAG_AUX | X86_FLAG_OVERFLOW);
-    if (old < immediate) cpu->flags |= X86_FLAG_CARRY;
-    if ((old ^ immediate ^ result) & 0x0010) cpu->flags |= X86_FLAG_AUX;
-    if (((old ^ immediate) & (old ^ result)) & 0x8000) cpu->flags |= X86_FLAG_OVERFLOW;
-    cpu->ax = result;
-    set_szp(cpu, result);
+    cpu->ax = execute_alu16(cpu, X86_ALU_SUB, cpu->ax, immediate);
 }
 
 static void set_ah(X86Cpu *cpu, uint8_t value) {
@@ -221,7 +747,27 @@ static void set_al(X86Cpu *cpu, uint8_t value) {
     cpu->ax = (uint16_t)((cpu->ax & 0xFF00) | value);
 }
 
-static void bios_int13(
+static void set_interrupt_return_carry(
+    X86Cpu *cpu,
+    uint8_t *memory,
+    int carry
+) {
+    uint16_t flags_offset = (uint16_t)(cpu->sp + 4);
+    uint32_t flags_address = x86_physical_address(cpu->ss, flags_offset);
+    uint16_t return_flags = read_u16_le(memory + flags_address);
+
+    if (carry) {
+        cpu->flags |= X86_FLAG_CARRY;
+        return_flags |= X86_FLAG_CARRY;
+    } else {
+        cpu->flags &= (uint16_t)~X86_FLAG_CARRY;
+        return_flags &= (uint16_t)~X86_FLAG_CARRY;
+    }
+
+    write_u16_le(memory + flags_address, return_flags);
+}
+
+static void bios_disk_service(
     X86Cpu *cpu,
     uint8_t *memory,
     const uint8_t *disk,
@@ -267,16 +813,16 @@ static void bios_int13(
     }
 
     if (error != 0) {
-        cpu->flags |= X86_FLAG_CARRY;
         set_ah(cpu, error);
         set_al(cpu, 0);
+        set_interrupt_return_carry(cpu, memory, 1);
         snprintf(trace_out, trace_cap, "BIOS INT 13h read failed (AH=0x%02X)", error);
         return;
     }
 
-    cpu->flags &= (uint16_t)~X86_FLAG_CARRY;
     set_ah(cpu, 0);
     set_al(cpu, count);
+    set_interrupt_return_carry(cpu, memory, 0);
     snprintf(trace_out, trace_cap, "BIOS INT 13h read %u sector(s) from CHS %u/%u/%u",
              count, cylinder, head, sector);
 }
@@ -314,6 +860,129 @@ static int protected_code_target(
            offset <= limit;
 }
 
+static int is_string_opcode(uint8_t opcode) {
+    return opcode >= 0xA4 && opcode <= 0xAF;
+}
+
+static void execute_string_instruction(
+    X86Cpu *cpu,
+    uint8_t *memory,
+    uint8_t opcode,
+    int segment_override,
+    uint8_t repeat_prefix,
+    uint16_t instruction_ip,
+    char *trace_out,
+    uint32_t trace_cap
+) {
+    int byte_operation = (opcode & 1) == 0;
+    uint16_t size = byte_operation ? 1 : 2;
+    int repeating = repeat_prefix != 0;
+
+    if (repeating && cpu->cx == 0) {
+        snprintf(trace_out, trace_cap, "%s string count is zero",
+                 repeat_prefix == 0xF2 ? "REPNE" : "REP");
+        return;
+    }
+
+    uint16_t source_segment = segment_override >= 0
+        ? *segment16(cpu, (uint8_t)segment_override)
+        : cpu->ds;
+    int16_t delta = (cpu->flags & X86_FLAG_DIRECTION) ? -(int16_t)size : (int16_t)size;
+    uint8_t source_byte;
+    uint8_t destination_byte;
+    uint16_t source_word;
+    uint16_t destination_word;
+    const char *name;
+
+    switch (opcode) {
+        case 0xA4:
+            source_byte = read_segment8(memory, source_segment, cpu->si);
+            write_segment8(memory, cpu->es, cpu->di, source_byte);
+            cpu->si = (uint16_t)(cpu->si + delta);
+            cpu->di = (uint16_t)(cpu->di + delta);
+            name = "MOVSB";
+            break;
+        case 0xA5:
+            source_word = read_segment16(memory, source_segment, cpu->si);
+            write_segment16(memory, cpu->es, cpu->di, source_word);
+            cpu->si = (uint16_t)(cpu->si + delta);
+            cpu->di = (uint16_t)(cpu->di + delta);
+            name = "MOVSW";
+            break;
+        case 0xA6:
+            source_byte = read_segment8(memory, source_segment, cpu->si);
+            destination_byte = read_segment8(memory, cpu->es, cpu->di);
+            (void)execute_alu8(cpu, X86_ALU_CMP, source_byte, destination_byte);
+            cpu->si = (uint16_t)(cpu->si + delta);
+            cpu->di = (uint16_t)(cpu->di + delta);
+            name = "CMPSB";
+            break;
+        case 0xA7:
+            source_word = read_segment16(memory, source_segment, cpu->si);
+            destination_word = read_segment16(memory, cpu->es, cpu->di);
+            (void)execute_alu16(cpu, X86_ALU_CMP, source_word, destination_word);
+            cpu->si = (uint16_t)(cpu->si + delta);
+            cpu->di = (uint16_t)(cpu->di + delta);
+            name = "CMPSW";
+            break;
+        case 0xAA:
+            write_segment8(memory, cpu->es, cpu->di, (uint8_t)cpu->ax);
+            cpu->di = (uint16_t)(cpu->di + delta);
+            name = "STOSB";
+            break;
+        case 0xAB:
+            write_segment16(memory, cpu->es, cpu->di, cpu->ax);
+            cpu->di = (uint16_t)(cpu->di + delta);
+            name = "STOSW";
+            break;
+        case 0xAC:
+            set_al(cpu, read_segment8(memory, source_segment, cpu->si));
+            cpu->si = (uint16_t)(cpu->si + delta);
+            name = "LODSB";
+            break;
+        case 0xAD:
+            cpu->ax = read_segment16(memory, source_segment, cpu->si);
+            cpu->si = (uint16_t)(cpu->si + delta);
+            name = "LODSW";
+            break;
+        case 0xAE:
+            destination_byte = read_segment8(memory, cpu->es, cpu->di);
+            (void)execute_alu8(
+                cpu, X86_ALU_CMP, (uint8_t)cpu->ax, destination_byte
+            );
+            cpu->di = (uint16_t)(cpu->di + delta);
+            name = "SCASB";
+            break;
+        default:
+            destination_word = read_segment16(memory, cpu->es, cpu->di);
+            (void)execute_alu16(cpu, X86_ALU_CMP, cpu->ax, destination_word);
+            cpu->di = (uint16_t)(cpu->di + delta);
+            name = "SCASW";
+            break;
+    }
+
+    if (repeating) {
+        cpu->cx = (uint16_t)(cpu->cx - 1);
+        int continue_repeat = cpu->cx != 0;
+        if (continue_repeat &&
+            (opcode == 0xA6 || opcode == 0xA7 ||
+             opcode == 0xAE || opcode == 0xAF)) {
+            int zero = (cpu->flags & X86_FLAG_ZERO) != 0;
+            continue_repeat = repeat_prefix == 0xF3 ? zero : !zero;
+        }
+        if (continue_repeat) {
+            cpu->ip = instruction_ip;
+        }
+    }
+
+    if (repeating) {
+        snprintf(trace_out, trace_cap, "%s %s",
+                 repeat_prefix == 0xF2 ? "REPNE" : "REP", name);
+    } else {
+        snprintf(trace_out, trace_cap, "%s", name);
+    }
+}
+
 uint8_t x86_step(
     X86Cpu *cpu,
     uint8_t *memory,
@@ -331,25 +1000,241 @@ uint8_t x86_step(
     uint8_t opcode = fetch8(cpu, memory);
     cpu->cycles++;
     uint8_t operand32 = 0;
-    if (opcode == 0x66) {
-        operand32 = 1;
+    uint8_t repeat_prefix = 0;
+    uint8_t prefix_count = 0;
+    int segment_override = -1;
+    for (;;) {
+        int is_prefix = 1;
+        switch (opcode) {
+            case 0x26: segment_override = 0; break;
+            case 0x2E: segment_override = 1; break;
+            case 0x36: segment_override = 2; break;
+            case 0x3E: segment_override = 3; break;
+            case 0x66: operand32 = 1; break;
+            case 0xF2: case 0xF3: repeat_prefix = opcode; break;
+            default: is_prefix = 0; break;
+        }
+        if (!is_prefix) {
+            break;
+        }
+        prefix_count++;
+        if (prefix_count >= 15) {
+            cpu->status = X86_STATUS_FAULT;
+            snprintf(trace_out, trace_cap, "FAULT: instruction exceeds 15 bytes");
+            return 1;
+        }
         opcode = fetch8(cpu, memory);
     }
 
-    if (operand32 && opcode != 0xEA) {
+    if (operand32 && opcode != 0xEA && !is_byte_operand_opcode(opcode)) {
         cpu->status = X86_STATUS_FAULT;
         snprintf(trace_out, trace_cap, "FAULT: unsupported operand-size prefix at %04X:%04X",
                  cpu->cs, instruction_ip);
+    } else if (is_string_opcode(opcode)) {
+        execute_string_instruction(
+            cpu, memory, opcode, segment_override, repeat_prefix,
+            instruction_ip, trace_out, trace_cap
+        );
     } else if (opcode == 0x90) {
         snprintf(trace_out, trace_cap, "NOP");
     } else if (opcode == 0xF4) {
         cpu->status = X86_STATUS_HALTED;
         snprintf(trace_out, trace_cap, "HLT");
+    } else if (opcode == 0x9C) {
+        push16(cpu, memory, (uint16_t)(cpu->flags | 0x0002));
+        snprintf(trace_out, trace_cap, "PUSHF");
+    } else if (opcode == 0x9D) {
+        cpu->flags = (uint16_t)(pop16(cpu, memory) | 0x0002);
+        snprintf(trace_out, trace_cap, "POPF");
+    } else if (opcode == 0xCF) {
+        cpu->ip = pop16(cpu, memory);
+        cpu->cs = pop16(cpu, memory);
+        cpu->flags = (uint16_t)(pop16(cpu, memory) | 0x0002);
+        snprintf(trace_out, trace_cap, "IRET");
+    } else if (opcode >= 0x50 && opcode <= 0x57) {
+        uint8_t index = opcode - 0x50;
+        push16(cpu, memory, *register16(cpu, index));
+        snprintf(trace_out, trace_cap, "PUSH r%u", index);
+    } else if (opcode >= 0x58 && opcode <= 0x5F) {
+        uint8_t index = opcode - 0x58;
+        *register16(cpu, index) = pop16(cpu, memory);
+        snprintf(trace_out, trace_cap, "POP r%u", index);
+    } else if (opcode == 0x68) {
+        push16(cpu, memory, fetch16(cpu, memory));
+        snprintf(trace_out, trace_cap, "PUSH imm16");
+    } else if (opcode == 0x6A) {
+        int8_t immediate = (int8_t)fetch8(cpu, memory);
+        push16(cpu, memory, (uint16_t)(int16_t)immediate);
+        snprintf(trace_out, trace_cap, "PUSH sign-extended imm8");
+    } else if (opcode >= 0xB0 && opcode <= 0xB7) {
+        uint8_t immediate = fetch8(cpu, memory);
+        uint8_t index = opcode - 0xB0;
+        set_register8(cpu, index, immediate);
+        snprintf(trace_out, trace_cap, "MOV r8, 0x%02X", immediate);
+    } else if (opcode == 0x88 || opcode == 0x8A || opcode == 0xC6) {
+        uint8_t modrm = fetch8(cpu, memory);
+        uint8_t register_index = (modrm >> 3) & 7;
+        X86Rm16 operand = decode_rm16(cpu, memory, modrm, segment_override);
+        if (opcode == 0x88) {
+            write_rm8(cpu, memory, operand, register8_value(cpu, register_index));
+            snprintf(trace_out, trace_cap, "MOV r/m8, r8");
+        } else if (opcode == 0x8A) {
+            set_register8(cpu, register_index, read_rm8(cpu, memory, operand));
+            snprintf(trace_out, trace_cap, "MOV r8, r/m8");
+        } else if (register_index == 0) {
+            write_rm8(cpu, memory, operand, fetch8(cpu, memory));
+            snprintf(trace_out, trace_cap, "MOV r/m8, imm8");
+        } else {
+            cpu->status = X86_STATUS_FAULT;
+            snprintf(trace_out, trace_cap, "FAULT: unsupported C6 group operation");
+            return 1;
+        }
+    } else if (
+        opcode == 0x00 || opcode == 0x02 ||
+        opcode == 0x08 || opcode == 0x0A ||
+        opcode == 0x20 || opcode == 0x22 ||
+        opcode == 0x28 || opcode == 0x2A ||
+        opcode == 0x30 || opcode == 0x32 ||
+        opcode == 0x38 || opcode == 0x3A ||
+        opcode == 0x84
+    ) {
+        uint8_t modrm = fetch8(cpu, memory);
+        X86AluOperation operation;
+        uint8_t direction;
+        if (!binary_alu8_info(opcode, &operation, &direction)) {
+            cpu->status = X86_STATUS_FAULT;
+            snprintf(trace_out, trace_cap, "FAULT: unsupported 8-bit ALU opcode");
+            return 1;
+        }
+        execute_binary_alu8(
+            cpu, memory, modrm, operation, direction, segment_override
+        );
+        snprintf(trace_out, trace_cap, "%s %s",
+                 alu_operation_name(operation),
+                 direction ? "r8, r/m8" : "r/m8, r8");
+    } else if (opcode == 0x80) {
+        uint8_t modrm = fetch8(cpu, memory);
+        uint8_t group = (modrm >> 3) & 7;
+        X86Rm16 operand = decode_rm16(cpu, memory, modrm, segment_override);
+        X86AluOperation operation;
+        if (!immediate_alu_operation(group, &operation)) {
+            cpu->status = X86_STATUS_FAULT;
+            snprintf(trace_out, trace_cap, "FAULT: unsupported 8-bit immediate ALU group operation");
+            return 1;
+        }
+        uint8_t immediate = fetch8(cpu, memory);
+        uint8_t result = execute_alu8(
+            cpu, operation, read_rm8(cpu, memory, operand), immediate
+        );
+        if (operation != X86_ALU_CMP) {
+            write_rm8(cpu, memory, operand, result);
+        }
+        snprintf(trace_out, trace_cap, "%s r/m8, imm8",
+                 alu_operation_name(operation));
+    } else if (
+        opcode == 0x04 || opcode == 0x0C || opcode == 0x24 ||
+        opcode == 0x2C || opcode == 0x34 || opcode == 0x3C ||
+        opcode == 0xA8
+    ) {
+        X86AluOperation operation;
+        int writes_result;
+        if (!accumulator_alu8_info(opcode, &operation, &writes_result)) {
+            cpu->status = X86_STATUS_FAULT;
+            snprintf(trace_out, trace_cap, "FAULT: unsupported accumulator ALU opcode");
+            return 1;
+        }
+        uint8_t immediate = fetch8(cpu, memory);
+        uint8_t result = execute_alu8(
+            cpu, operation, (uint8_t)cpu->ax, immediate
+        );
+        if (writes_result) {
+            set_al(cpu, result);
+        }
+        snprintf(trace_out, trace_cap, "%s AL, 0x%02X",
+                 alu_operation_name(operation), immediate);
     } else if (opcode >= 0xB8 && opcode <= 0xBF) {
         uint16_t immediate = fetch16(cpu, memory);
         uint8_t index = opcode - 0xB8;
         *register16(cpu, index) = immediate;
         snprintf(trace_out, trace_cap, "MOV r%u, 0x%04X", index, immediate);
+    } else if (opcode == 0x89 || opcode == 0x8B || opcode == 0xC7) {
+        uint8_t modrm = fetch8(cpu, memory);
+        uint8_t register_index = (modrm >> 3) & 7;
+        X86Rm16 operand = decode_rm16(cpu, memory, modrm, segment_override);
+        if (opcode == 0x89) {
+            write_rm16(cpu, memory, operand, *register16(cpu, register_index));
+            snprintf(trace_out, trace_cap, "MOV r/m16, r16");
+        } else if (opcode == 0x8B) {
+            *register16(cpu, register_index) = read_rm16(cpu, memory, operand);
+            snprintf(trace_out, trace_cap, "MOV r16, r/m16");
+        } else if (register_index == 0) {
+            write_rm16(cpu, memory, operand, fetch16(cpu, memory));
+            snprintf(trace_out, trace_cap, "MOV r/m16, imm16");
+        } else {
+            cpu->status = X86_STATUS_FAULT;
+            snprintf(trace_out, trace_cap, "FAULT: unsupported C7 group operation");
+            return 1;
+        }
+    } else if (opcode == 0x8D) {
+        uint8_t modrm = fetch8(cpu, memory);
+        uint8_t register_index = (modrm >> 3) & 7;
+        X86Rm16 operand = decode_rm16(cpu, memory, modrm, segment_override);
+        if (operand.is_register) {
+            cpu->status = X86_STATUS_FAULT;
+            snprintf(trace_out, trace_cap, "FAULT: LEA requires a memory operand");
+            return 1;
+        }
+        *register16(cpu, register_index) = operand.offset;
+        snprintf(trace_out, trace_cap, "LEA r%u, [effective address]", register_index);
+    } else if (
+        opcode == 0x01 || opcode == 0x03 ||
+        opcode == 0x09 || opcode == 0x0B ||
+        opcode == 0x21 || opcode == 0x23 ||
+        opcode == 0x29 || opcode == 0x2B ||
+        opcode == 0x31 || opcode == 0x33 ||
+        opcode == 0x39 || opcode == 0x3B ||
+        opcode == 0x85
+    ) {
+        uint8_t modrm = fetch8(cpu, memory);
+        X86AluOperation operation;
+        uint8_t direction;
+        if (!binary_alu_info(opcode, &operation, &direction)) {
+            cpu->status = X86_STATUS_FAULT;
+            snprintf(trace_out, trace_cap, "FAULT: unsupported binary ALU opcode");
+            return 1;
+        }
+        execute_binary_alu(
+            cpu, memory, modrm, operation, direction, segment_override
+        );
+        snprintf(trace_out, trace_cap, "%s %s",
+                 alu_operation_name(operation),
+                 direction ? "r16, r/m16" : "r/m16, r16");
+    } else if (opcode == 0x81 || opcode == 0x83) {
+        uint8_t modrm = fetch8(cpu, memory);
+        uint8_t group = (modrm >> 3) & 7;
+        X86AluOperation operation;
+        X86Rm16 operand = decode_rm16(cpu, memory, modrm, segment_override);
+        if (!immediate_alu_operation(group, &operation)) {
+            cpu->status = X86_STATUS_FAULT;
+            snprintf(trace_out, trace_cap, "FAULT: unsupported immediate ALU group operation");
+            return 1;
+        }
+
+        uint16_t immediate;
+        if (opcode == 0x81) {
+            immediate = fetch16(cpu, memory);
+        } else {
+            immediate = (uint16_t)(int16_t)(int8_t)fetch8(cpu, memory);
+        }
+        uint16_t result = execute_alu16(
+            cpu, operation, read_rm16(cpu, memory, operand), immediate
+        );
+        if (operation != X86_ALU_CMP) {
+            write_rm16(cpu, memory, operand, result);
+        }
+        snprintf(trace_out, trace_cap, "%s r/m16, %s",
+                 alu_operation_name(operation),
+                 opcode == 0x81 ? "imm16" : "sign-extended imm8");
     } else if (opcode == 0x8E) {
         uint8_t modrm = fetch8(cpu, memory);
         uint8_t segment = (modrm >> 3) & 7;
@@ -378,6 +1263,36 @@ uint8_t x86_step(
         int16_t displacement = (int16_t)fetch16(cpu, memory);
         cpu->ip = (uint16_t)(cpu->ip + displacement);
         snprintf(trace_out, trace_cap, "JMP near %+d", displacement);
+    } else if (opcode == 0xE8) {
+        int16_t displacement = (int16_t)fetch16(cpu, memory);
+        push16(cpu, memory, cpu->ip);
+        cpu->ip = (uint16_t)(cpu->ip + displacement);
+        snprintf(trace_out, trace_cap, "CALL near %+d", displacement);
+    } else if (opcode == 0xC3 || opcode == 0xC2) {
+        uint16_t stack_adjustment = opcode == 0xC2 ? fetch16(cpu, memory) : 0;
+        cpu->ip = pop16(cpu, memory);
+        cpu->sp = (uint16_t)(cpu->sp + stack_adjustment);
+        snprintf(trace_out, trace_cap, "RET");
+    } else if (opcode == 0xFF || opcode == 0x8F) {
+        uint8_t modrm = fetch8(cpu, memory);
+        uint8_t operation = (modrm >> 3) & 7;
+        X86Rm16 operand = decode_rm16(cpu, memory, modrm, segment_override);
+        if (opcode == 0xFF && operation == 2) {
+            uint16_t target = read_rm16(cpu, memory, operand);
+            push16(cpu, memory, cpu->ip);
+            cpu->ip = target;
+            snprintf(trace_out, trace_cap, "CALL r/m16");
+        } else if (opcode == 0xFF && operation == 6) {
+            push16(cpu, memory, read_rm16(cpu, memory, operand));
+            snprintf(trace_out, trace_cap, "PUSH r/m16");
+        } else if (opcode == 0x8F && operation == 0) {
+            write_rm16(cpu, memory, operand, pop16(cpu, memory));
+            snprintf(trace_out, trace_cap, "POP r/m16");
+        } else {
+            cpu->status = X86_STATUS_FAULT;
+            snprintf(trace_out, trace_cap, "FAULT: unsupported stack/control group operation");
+            return 1;
+        }
     } else if (opcode >= 0x70 && opcode <= 0x7F) {
         int8_t displacement = (int8_t)fetch8(cpu, memory);
         if (condition_true(cpu, opcode & 0x0F)) {
@@ -386,13 +1301,22 @@ uint8_t x86_step(
         snprintf(trace_out, trace_cap, "Jcc %X %+d", opcode & 0x0F, displacement);
     } else if (opcode == 0xCD) {
         uint8_t vector = fetch8(cpu, memory);
-        if (vector != 0x13) {
-            cpu->status = X86_STATUS_FAULT;
-            snprintf(trace_out, trace_cap, "FAULT: unsupported software interrupt 0x%02X",
-                     vector);
-            return 1;
+        if (vector == X86_BIOS_DISK_VECTOR) {
+            bios_disk_service(cpu, memory, disk, disk_size, trace_out, trace_cap);
+        } else {
+            uint32_t vector_address = (uint32_t)vector * 4;
+            uint16_t target_ip = read_u16_le(memory + vector_address);
+            uint16_t target_cs = read_u16_le(memory + vector_address + 2);
+
+            push16(cpu, memory, (uint16_t)(cpu->flags | 0x0002));
+            push16(cpu, memory, cpu->cs);
+            push16(cpu, memory, cpu->ip);
+            cpu->flags &= (uint16_t)~(X86_FLAG_INTERRUPT | X86_FLAG_TRAP);
+            cpu->cs = target_cs;
+            cpu->ip = target_ip;
+            snprintf(trace_out, trace_cap, "INT 0x%02X -> %04X:%04X",
+                     vector, target_cs, target_ip);
         }
-        bios_int13(cpu, memory, disk, disk_size, trace_out, trace_cap);
     } else if (opcode == 0x0F) {
         uint8_t second_opcode = fetch8(cpu, memory);
         if (second_opcode == 0x01) {
