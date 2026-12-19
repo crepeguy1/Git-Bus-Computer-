@@ -543,6 +543,22 @@ static uint8_t execute_alu8(
     return result;
 }
 
+static uint16_t execute_inc_dec16(
+    X86Cpu *cpu,
+    uint16_t value,
+    int decrement
+) {
+    uint16_t carry = cpu->flags & X86_FLAG_CARRY;
+    uint16_t result = execute_alu16(
+        cpu,
+        decrement ? X86_ALU_SUB : X86_ALU_ADD,
+        value,
+        1
+    );
+    cpu->flags = (uint16_t)((cpu->flags & ~X86_FLAG_CARRY) | carry);
+    return result;
+}
+
 static const char *alu_operation_name(X86AluOperation operation) {
     switch (operation) {
         case X86_ALU_ADD: return "ADD";
@@ -1059,6 +1075,13 @@ uint8_t x86_step(
         uint8_t index = opcode - 0x58;
         *register16(cpu, index) = pop16(cpu, memory);
         snprintf(trace_out, trace_cap, "POP r%u", index);
+    } else if (opcode >= 0x40 && opcode <= 0x4F) {
+        uint8_t index = opcode & 7;
+        int decrement = opcode >= 0x48;
+        uint16_t *value = register16(cpu, index);
+        *value = execute_inc_dec16(cpu, *value, decrement);
+        snprintf(trace_out, trace_cap, "%s r%u",
+                 decrement ? "DEC" : "INC", index);
     } else if (opcode == 0x68) {
         push16(cpu, memory, fetch16(cpu, memory));
         snprintf(trace_out, trace_cap, "PUSH imm16");
@@ -1299,6 +1322,36 @@ uint8_t x86_step(
             cpu->ip = (uint16_t)(cpu->ip + displacement);
         }
         snprintf(trace_out, trace_cap, "Jcc %X %+d", opcode & 0x0F, displacement);
+    } else if (opcode >= 0xE0 && opcode <= 0xE3) {
+        int8_t displacement = (int8_t)fetch8(cpu, memory);
+        int take_branch;
+        if (opcode != 0xE3) {
+            cpu->cx = (uint16_t)(cpu->cx - 1);
+        }
+        switch (opcode) {
+            case 0xE0:
+                take_branch = cpu->cx != 0 &&
+                              (cpu->flags & X86_FLAG_ZERO) == 0;
+                break;
+            case 0xE1:
+                take_branch = cpu->cx != 0 &&
+                              (cpu->flags & X86_FLAG_ZERO) != 0;
+                break;
+            case 0xE2:
+                take_branch = cpu->cx != 0;
+                break;
+            default:
+                take_branch = cpu->cx == 0;
+                break;
+        }
+        if (take_branch) {
+            cpu->ip = (uint16_t)(cpu->ip + displacement);
+        }
+        snprintf(trace_out, trace_cap, "%s %+d",
+                 opcode == 0xE0 ? "LOOPNE" :
+                 opcode == 0xE1 ? "LOOPE" :
+                 opcode == 0xE2 ? "LOOP" : "JCXZ",
+                 displacement);
     } else if (opcode == 0xCD) {
         uint8_t vector = fetch8(cpu, memory);
         if (vector == X86_BIOS_DISK_VECTOR) {

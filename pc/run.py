@@ -253,6 +253,22 @@ def initialize_boot_demo(motherboard: GitMotherboard) -> str:
     return commit
 
 
+def import_boot_floppy(motherboard: GitMotherboard, image_path: Path) -> str:
+    image = image_path.read_bytes()
+    if len(image) != FLOPPY_IMAGE_SIZE:
+        raise ValueError(
+            f"Boot floppy image must be exactly {FLOPPY_IMAGE_SIZE} bytes; "
+            f"got {len(image)}"
+        )
+    if image[510:512] != b"\x55\xAA":
+        raise ValueError("Boot floppy image is missing the 0x55AA boot signature")
+
+    return motherboard.commit_chips(
+        {FLOPPY_CHIP: image},
+        "[PC BIOS] IMPORT bootable 1.44 MiB floppy image",
+    )
+
+
 def _write_x86_descriptor(
     memory: bytearray,
     address: int,
@@ -488,6 +504,11 @@ def main() -> None:
         action="store_true",
         help="Initialize a floppy bootloader and Git-backed hard-disk kernel",
     )
+    parser.add_argument(
+        "--import-floppy",
+        type=Path,
+        help="Import a bootable 1.44 MiB floppy image into pc-floppy.img",
+    )
     parser.add_argument("--steps", type=int, default=0, help="Maximum instructions to execute")
     parser.add_argument(
         "--batch-size",
@@ -506,7 +527,11 @@ def main() -> None:
         parser.error("--trace requires --batch-size 1 for cycle-by-cycle Git commits")
     if args.init_demo and args.init_boot_demo:
         parser.error("choose only one initialization option")
-    if args.steps == 0 and not (args.init_demo or args.init_boot_demo):
+    if args.import_floppy and (args.init_demo or args.init_boot_demo):
+        parser.error("--import-floppy must be run separately from initialization")
+    if args.steps == 0 and not (
+        args.init_demo or args.init_boot_demo or args.import_floppy
+    ):
         parser.error("specify --steps, an initialization option, or both")
 
     motherboard = GitMotherboard(repo_dir=os.path.abspath(args.repo), branch=args.branch)
@@ -529,6 +554,9 @@ def main() -> None:
         )
         commit = initialize_boot_demo(motherboard)
         print(f"Initialized x86 boot demo on origin/{args.branch} [{commit[:7]}]")
+    if args.import_floppy:
+        commit = import_boot_floppy(motherboard, args.import_floppy)
+        print(f"Imported boot floppy to origin/{args.branch} [{commit[:7]}]")
 
     if args.steps == 0:
         return

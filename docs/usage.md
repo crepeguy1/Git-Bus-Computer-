@@ -153,6 +153,18 @@ python -m pc.run --steps 100 --batch-size 2
 
 Use `--batch-size 1 --trace` to commit and print each instruction separately. Do not run this prototype at the same time as another process that modifies the same bus state.
 
+### Import a bootable floppy image
+
+The x86 prototype can store a raw, bootable 1.44 MiB floppy image in `pc-floppy.img` on `origin/hw-bus`. Initialize the prototype BIOS state first, then import the image; importing replaces the floppy chip but leaves CPU and RAM state unchanged:
+
+```powershell
+python -m pc.run --init-boot-demo
+python -m pc.run --import-floppy C:\path\to\freedos.img
+python -m pc.run --steps 100 --batch-size 100 --trace
+```
+
+The importer requires exactly 1,474,560 bytes and the standard `0x55AA` boot-sector signature. It does not download or bundle an operating system. The current BIOS supports only a limited CHS disk-read path, so importing an image does not imply that FreeDOS will boot; trace the first unsupported instruction or BIOS request to guide subsequent emulator work. Do not import or run an image while another process is modifying the same bus.
+
 ### Boot a kernel from the Git-backed hard disk
 
 This demonstration initializes a BIOS-like reset stub, a 1.44 MiB Git-backed floppy image, a boot sector, a second-stage loader, and a tiny protected-mode kernel in the sparse Git-backed hard disk. The boot sector reads floppy sector 2 to `0x7C00`; the second stage reads floppy sector 2 to `0x7E00`, then issues an `INT 13h, AH=02h` read for hard-disk drive `0x80`, CHS `0/0/2` (LBA 1). The Python runner services that guest request by reading the corresponding 512 bytes from sparse disk page 0, resumes the guest, and the loader places the kernel at `0x8000`. The second stage loads a GDT, sets `CR0.PE`, and far-jumps to the kernel. The runner atomically hands off CPU and RAM state to the IA-32 core; this is a narrow boot path, not a unified CPU or PC implementation. Initialization resets the x86 demo images and writes to `origin/hw-bus`:

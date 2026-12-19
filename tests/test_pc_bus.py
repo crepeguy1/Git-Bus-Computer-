@@ -17,6 +17,7 @@ from pc.run import (
     decode_cpu_state,
     run_batch,
     initialize_boot_demo,
+    import_boot_floppy,
 )
 from pc.run_ia32 import (
     CPU_CHIP as IA32_CPU_CHIP,
@@ -117,6 +118,46 @@ class GitBusX86IntegrationTests(unittest.TestCase):
                 ).stdout,
                 persisted_cpu,
             )
+
+    def test_imports_bootable_floppy_image_to_git_bus(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="git-ram-pc-floppy-import-") as temp_dir:
+            root = Path(temp_dir)
+            motherboard, remote = self.make_motherboard(root)
+            image = bytearray(FLOPPY_IMAGE_SIZE)
+            image[:3] = b"\xEB\x3C\x90"
+            image[510:512] = b"\x55\xAA"
+            image_path = root / "freedos.img"
+            image_path.write_bytes(image)
+
+            commit = import_boot_floppy(motherboard, image_path)
+
+            self.assertEqual(
+                motherboard.git("show", f"{commit}:{FLOPPY_CHIP}"),
+                bytes(image),
+            )
+            self.assertEqual(
+                motherboard.git(
+                    "--git-dir",
+                    str(remote),
+                    "show",
+                    f"hw-bus:{FLOPPY_CHIP}",
+                ),
+                bytes(image),
+            )
+
+    def test_rejects_invalid_boot_floppy_images(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="git-ram-pc-floppy-import-") as temp_dir:
+            root = Path(temp_dir)
+            motherboard, _ = self.make_motherboard(root)
+            image_path = root / "invalid.img"
+
+            image_path.write_bytes(b"too small")
+            with self.assertRaisesRegex(ValueError, "must be exactly"):
+                import_boot_floppy(motherboard, image_path)
+
+            image_path.write_bytes(bytes(FLOPPY_IMAGE_SIZE))
+            with self.assertRaisesRegex(ValueError, "boot signature"):
+                import_boot_floppy(motherboard, image_path)
 
     def test_guest_loads_kernel_from_git_hard_disk_after_floppy_boot(self) -> None:
         with tempfile.TemporaryDirectory(prefix="git-ram-pc-boot-test-") as temp_dir:

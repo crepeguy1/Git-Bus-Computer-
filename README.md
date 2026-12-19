@@ -166,6 +166,14 @@ python -m pc.run --steps 100 --batch-size 100
 python -m pc.run_ia32 --steps 6 --batch-size 6
 ```
 
+To replace the demo floppy with a bootable 1.44 MiB raw floppy image, initialize the BIOS state and import the image in separate commands:
+```bash
+python -m pc.run --init-boot-demo
+python -m pc.run --import-floppy C:\path\to\freedos.img
+python -m pc.run --steps 100 --batch-size 100 --trace
+```
+The imported image is stored as `pc-floppy.img` on `origin/hw-bus`. The importer checks the image size and boot signature; current BIOS/device support is limited, so this does not guarantee that FreeDOS boots. See the [usage guide](docs/usage.md) for details.
+
 Run the local-remote end-to-end integration test and existing tests with:
 ```bash
 python -m unittest discover -s tests -v

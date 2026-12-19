@@ -83,6 +83,78 @@ static void test_relative_jump_and_unsupported_opcode(void) {
     assert(strstr(trace, "unsupported opcode 0x0F") != NULL);
 }
 
+static void test_inc_dec_and_loop_control_flow(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[1024] = {0};
+    char trace[128];
+    const uint16_t arithmetic_flags =
+        X86_FLAG_CARRY | X86_FLAG_PARITY | X86_FLAG_AUX |
+        X86_FLAG_ZERO | X86_FLAG_SIGN | X86_FLAG_OVERFLOW;
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ax = 0xFFFF;
+    cpu.bx = 0x8000;
+    cpu.flags |= X86_FLAG_CARRY;
+    memory[0] = 0x40;
+    memory[1] = 0x4B;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0 && (cpu.flags & X86_FLAG_CARRY) != 0);
+    assert((cpu.flags & arithmetic_flags) ==
+           (X86_FLAG_CARRY | X86_FLAG_PARITY | X86_FLAG_AUX | X86_FLAG_ZERO));
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.bx == 0x7FFF && (cpu.flags & X86_FLAG_CARRY) != 0);
+    assert((cpu.flags & X86_FLAG_OVERFLOW) != 0);
+
+    cpu.ip = 10;
+    cpu.cx = 2;
+    cpu.flags &= (uint16_t)~X86_FLAG_ZERO;
+    memory[10] = 0xE2; memory[11] = 0xFE;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.cx == 1 && cpu.ip == 10);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.cx == 0 && cpu.ip == 12);
+
+    cpu.ip = 20;
+    cpu.cx = 2;
+    cpu.flags &= (uint16_t)~X86_FLAG_ZERO;
+    memory[20] = 0xE0; memory[21] = 0xFE;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.cx == 1 && cpu.ip == 20);
+    cpu.flags |= X86_FLAG_ZERO;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.cx == 0 && cpu.ip == 22);
+
+    cpu.ip = 25;
+    cpu.cx = 2;
+    cpu.flags |= X86_FLAG_ZERO;
+    memory[25] = 0xE1; memory[26] = 0xFE;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.cx == 1 && cpu.ip == 25 && (cpu.flags & X86_FLAG_ZERO) != 0);
+    cpu.flags &= (uint16_t)~X86_FLAG_ZERO;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.cx == 0 && cpu.ip == 27 && (cpu.flags & X86_FLAG_ZERO) == 0);
+
+    cpu.ip = 30;
+    cpu.cx = 1;
+    cpu.flags |= X86_FLAG_ZERO;
+    memory[30] = 0xE1; memory[31] = 0xFE;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.cx == 0 && cpu.ip == 32);
+
+    cpu.ip = 40;
+    cpu.cx = 0;
+    memory[40] = 0xE3; memory[41] = 0x02;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.cx == 0 && cpu.ip == 44);
+    cpu.ip = 40;
+    cpu.cx = 1;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.cx == 1 && cpu.ip == 42);
+    assert((cpu.flags & X86_FLAG_ZERO) != 0);
+}
+
 static void test_bios_reads_floppy_sector_to_es_bx(void) {
     X86Cpu cpu;
     static uint8_t memory[X86_MEMORY_SIZE];
@@ -654,6 +726,7 @@ int main(void) {
     test_reset_vector();
     test_move_add_subtract_and_halt();
     test_relative_jump_and_unsupported_opcode();
+    test_inc_dec_and_loop_control_flow();
     test_bios_reads_floppy_sector_to_es_bx();
     test_bios_reports_invalid_sector();
     test_bios_requests_git_backed_hard_disk_read();
