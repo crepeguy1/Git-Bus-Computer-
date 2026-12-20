@@ -594,6 +594,24 @@ uint8_t ia32_step(
 
     if (opcode == 0x90) {
         snprintf(trace_out, trace_cap, "NOP");
+    } else if (opcode == 0xFA) {
+        cpu->eflags &= ~IA32_FLAG_INTERRUPT;
+        snprintf(trace_out, trace_cap, "CLI");
+    } else if (opcode == 0xFB) {
+        cpu->eflags |= IA32_FLAG_INTERRUPT;
+        snprintf(trace_out, trace_cap, "STI");
+    } else if (opcode == 0xFC) {
+        cpu->eflags &= ~IA32_FLAG_DIRECTION;
+        snprintf(trace_out, trace_cap, "CLD");
+    } else if (opcode == 0xFD) {
+        cpu->eflags |= IA32_FLAG_DIRECTION;
+        snprintf(trace_out, trace_cap, "STD");
+    } else if (opcode == 0x98) {
+        cpu->regs[0] = (uint32_t)(int32_t)(int16_t)(uint16_t)cpu->regs[0];
+        snprintf(trace_out, trace_cap, "CWDE");
+    } else if (opcode == 0x99) {
+        cpu->regs[2] = (cpu->regs[0] & 0x80000000u) != 0 ? UINT32_MAX : 0;
+        snprintf(trace_out, trace_cap, "CDQ");
     } else if (opcode == 0xF4) {
         cpu->status = IA32_STATUS_HALTED;
         snprintf(trace_out, trace_cap, "HLT");

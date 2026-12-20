@@ -144,6 +144,8 @@ This is a limited one-way boot-time bridge, not a unified CPU or complete BIOS/b
 
 `pc/hardware_profile.py` records the minimum target for the 2003 Windows PC release of Halo: 32-bit x86 (Pentium II/Athlon class), 128 MiB RAM, 1.2 GB disk, and a 32 MiB T&L-capable DirectX 8.1-era GPU. `pc/sparse_device.py` provides sparse Git-backed RAM and disk at those capacities. A separate [32-bit x86 CPU prototype](pc/ia32_cpu.c) now supports a minimal GDT-based protected-mode transition alongside common register, memory, branch, and stack operations. It is not a compatible PC emulator: paging, interrupts, most x86 instructions, BIOS, the required operating system, and GPU are still missing. See the [hardware specification](docs/spec.md) for details.
 
+The staged plan from this prototype to running the Windows PC game is in the separate [Halo roadmap](docs/halo-roadmap.md). FreeDOS is only an optional boot diagnostic; the game requires a Windows and DirectX-compatible platform.
+
 The boot demo loads its second stage from the Git-backed floppy, then has guest code request the kernel from the sparse Git-backed hard disk through an IVT-dispatched BIOS handler. Real-mode `INT`/`IRET` and flag-stack operations are implemented for this path; the handler still uses a private host-assisted disk-service trap. It runs a tiny kernel after a protected-mode handoff, not a full operating system. See the [usage guide](docs/usage.md) for commands and current limitations.
 
 The demo commands below write to `origin/hw-bus`. Run them only when that remote branch is the one you intend to change:
@@ -170,9 +172,9 @@ To replace the demo floppy with a bootable 1.44 MiB raw floppy image, initialize
 ```bash
 python -m pc.run --init-boot-demo
 python -m pc.run --import-floppy C:\path\to\freedos.img
-python -m pc.run --steps 100 --batch-size 100 --trace
+python -m pc.run --steps 20 --batch-size 1 --trace
 ```
-The imported image is stored as `pc-floppy.img` on `origin/hw-bus`. The importer checks the image size and boot signature; current BIOS/device support is limited, so this does not guarantee that FreeDOS boots. See the [usage guide](docs/usage.md) for details.
+The imported image is stored as `pc-floppy.img` on `origin/hw-bus`. The importer checks the image size and boot signature; current BIOS/device support is limited, so this does not guarantee that FreeDOS boots. Trace mode requires `--batch-size 1` and creates one Git commit per instruction. See the [usage guide](docs/usage.md) for details.
 
 Run the local-remote end-to-end integration test and existing tests with:
 ```bash

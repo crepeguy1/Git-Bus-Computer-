@@ -83,6 +83,52 @@ static void test_relative_jump_and_unsupported_opcode(void) {
     assert(strstr(trace, "unsupported opcode 0x0F") != NULL);
 }
 
+static void test_cli_sti_toggle_interrupt_flag(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[1024] = {0};
+    char trace[128];
+    const uint16_t preserved_flags =
+        X86_FLAG_CARRY | X86_FLAG_ZERO |
+        X86_FLAG_DIRECTION | X86_FLAG_OVERFLOW;
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.flags |= X86_FLAG_INTERRUPT | preserved_flags;
+    memory[0] = 0xFA;
+    memory[1] = 0xFB;
+
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(strcmp(trace, "CLI") == 0);
+    assert((cpu.flags & (X86_FLAG_INTERRUPT | preserved_flags)) == preserved_flags);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(strcmp(trace, "STI") == 0);
+    assert((cpu.flags & (X86_FLAG_INTERRUPT | preserved_flags)) ==
+           (X86_FLAG_INTERRUPT | preserved_flags));
+}
+
+static void test_cld_std_toggle_direction_flag(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[1024] = {0};
+    char trace[128];
+    const uint16_t preserved_flags = X86_FLAG_CARRY | X86_FLAG_ZERO;
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.flags |= X86_FLAG_DIRECTION | preserved_flags;
+    memory[0] = 0xFC;
+    memory[1] = 0xFD;
+
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(strcmp(trace, "CLD") == 0);
+    assert((cpu.flags & (X86_FLAG_DIRECTION | preserved_flags)) == preserved_flags);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(strcmp(trace, "STD") == 0);
+    assert((cpu.flags & (X86_FLAG_DIRECTION | preserved_flags)) ==
+           (X86_FLAG_DIRECTION | preserved_flags));
+}
+
 static void test_inc_dec_and_loop_control_flow(void) {
     X86Cpu cpu;
     uint8_t memory[X86_MEMORY_SIZE] = {0};
@@ -327,6 +373,32 @@ static void test_modrm_register_and_memory_moves(void) {
     assert(cpu.ax == 0xCAFE);
 }
 
+static void test_move_segment_register_to_register_and_memory(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[1024] = {0};
+    char trace[128];
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ds = 0x1234;
+    memory[0] = 0x8C; memory[1] = 0xD8; /* MOV AX, DS */
+    memory[2] = 0x8C; memory[3] = 0x1E; /* MOV [0x0100], DS */
+    memory[4] = 0x00; memory[5] = 0x01;
+
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0x1234);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    uint32_t destination = x86_physical_address(cpu.ds, 0x0100);
+    assert(memory[destination] == 0x34 && memory[destination + 1] == 0x12);
+
+    cpu.ip = 6;
+    memory[6] = 0x8C; memory[7] = 0xF0; /* Invalid segment-register index */
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.status == X86_STATUS_FAULT);
+    assert(strstr(trace, "unsupported MOV segment-register operand") != NULL);
+}
+
 static void test_stack_calls_and_returns(void) {
     X86Cpu cpu;
     static uint8_t memory[X86_MEMORY_SIZE];
@@ -563,6 +635,318 @@ static void test_byte_register_memory_moves_and_alu(void) {
     assert((cpu.flags & arithmetic_flags) == (X86_FLAG_PARITY | X86_FLAG_ZERO));
 }
 
+static void test_adc_and_sbb_consume_carry_across_operand_sizes(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[1024] = {0};
+    char trace[128];
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    memory[0] = 0x14; memory[1] = 0x00;       /* ADC AL, 0 */
+    memory[2] = 0x1C; memory[3] = 0x00;       /* SBB AL, 0 */
+    memory[4] = 0x83; memory[5] = 0xD7; memory[6] = 0x00; /* ADC DI, 0 */
+    memory[7] = 0x83; memory[8] = 0xDF; memory[9] = 0x00; /* SBB DI, 0 */
+    memory[10] = 0x11; memory[11] = 0xD8;     /* ADC AX, BX */
+    memory[12] = 0x19; memory[13] = 0xD8;     /* SBB AX, BX */
+    memory[14] = 0x80; memory[15] = 0xD0; memory[16] = 0x00; /* ADC AL, 0 */
+    memory[17] = 0x80; memory[18] = 0xD8; memory[19] = 0x00; /* SBB AL, 0 */
+
+    cpu.ax = 0;
+    cpu.flags |= X86_FLAG_CARRY;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 1 && (cpu.flags & X86_FLAG_CARRY) == 0);
+
+    cpu.ax = 0;
+    cpu.flags |= X86_FLAG_CARRY;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0x00FF);
+    assert((cpu.flags & (X86_FLAG_CARRY | X86_FLAG_AUX | X86_FLAG_SIGN)) ==
+           (X86_FLAG_CARRY | X86_FLAG_AUX | X86_FLAG_SIGN));
+
+    cpu.di = 0xFFFF;
+    cpu.flags |= X86_FLAG_CARRY;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.di == 0 && (cpu.flags & X86_FLAG_CARRY) != 0);
+
+    cpu.di = 0;
+    cpu.flags |= X86_FLAG_CARRY;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.di == 0xFFFF && (cpu.flags & X86_FLAG_CARRY) != 0);
+
+    cpu.ax = 0x7FFF;
+    cpu.bx = 0;
+    cpu.flags |= X86_FLAG_CARRY;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0x8000 && (cpu.flags & X86_FLAG_OVERFLOW) != 0);
+
+    cpu.ax = 0x8000;
+    cpu.bx = 0x7FFF;
+    cpu.flags |= X86_FLAG_CARRY;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0 && (cpu.flags & X86_FLAG_OVERFLOW) != 0);
+
+    cpu.ax = 0;
+    cpu.flags |= X86_FLAG_CARRY;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 1 && (cpu.flags & X86_FLAG_CARRY) == 0);
+    cpu.ax = 0;
+    cpu.flags |= X86_FLAG_CARRY;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0x00FF && (cpu.flags & X86_FLAG_CARRY) != 0);
+}
+
+static void test_cbw_and_cwd_sign_extend_without_changing_flags(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[1024] = {0};
+    char trace[128];
+    const uint16_t preserved_flags = X86_FLAG_CARRY | X86_FLAG_ZERO;
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ax = 0x80FF;
+    cpu.dx = 0x1234;
+    cpu.flags |= preserved_flags;
+    memory[0] = 0x98;
+    memory[1] = 0x99;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0xFFFF && cpu.dx == 0x1234);
+    assert((cpu.flags & preserved_flags) == preserved_flags);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.dx == 0xFFFF && (cpu.flags & preserved_flags) == preserved_flags);
+
+    cpu.ip = 0;
+    cpu.ax = 0x7F42;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0x0042);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.dx == 0);
+}
+
+static void test_unsigned_multiply_byte_and_word_forms(void) {
+    X86Cpu cpu;
+    static uint8_t memory[X86_MEMORY_SIZE];
+    uint8_t disk[1024] = {0};
+    char trace[128];
+    const uint16_t preserved_flags = X86_FLAG_PARITY | X86_FLAG_AUX |
+                                     X86_FLAG_ZERO | X86_FLAG_SIGN;
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    memory[0] = 0xF6; memory[1] = 0xE3; /* MUL BL */
+    memory[2] = 0xF6; memory[3] = 0xE3; /* MUL BL */
+    memory[4] = 0xF7; memory[5] = 0xE3; /* MUL BX */
+    memory[6] = 0xF7; memory[7] = 0x27; /* MUL word [BX] */
+    memory[8] = 0xF7; memory[9] = 0xFB; /* Unsupported F7 /7 */
+
+    cpu.ax = 0x0010;
+    cpu.bx = 0x0010;
+    cpu.flags |= preserved_flags;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0x0100);
+    assert((cpu.flags & (X86_FLAG_CARRY | X86_FLAG_OVERFLOW)) ==
+           (X86_FLAG_CARRY | X86_FLAG_OVERFLOW));
+    assert((cpu.flags & preserved_flags) == preserved_flags);
+
+    cpu.ax = 0x000F;
+    cpu.bx = 0x0002;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0x001E);
+    assert((cpu.flags & (X86_FLAG_CARRY | X86_FLAG_OVERFLOW)) == 0);
+
+    cpu.ax = 0xFFFF;
+    cpu.bx = 0x0002;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0xFFFE && cpu.dx == 0x0001);
+    assert((cpu.flags & (X86_FLAG_CARRY | X86_FLAG_OVERFLOW)) ==
+           (X86_FLAG_CARRY | X86_FLAG_OVERFLOW));
+
+    cpu.ip = 6;
+    cpu.ax = 3;
+    cpu.bx = 0x0100;
+    memory[0x0100] = 4;
+    memory[0x0101] = 0;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 12 && cpu.dx == 0);
+    assert((cpu.flags & (X86_FLAG_CARRY | X86_FLAG_OVERFLOW)) == 0);
+
+    cpu.ip = 8;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.status == X86_STATUS_FAULT);
+    assert(strstr(trace, "unsupported F7 group operation 7") != NULL);
+}
+
+static void test_unsigned_divide_word_register_memory_and_errors(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[1024] = {0};
+    char trace[128];
+    const uint16_t preserved_flags = X86_FLAG_CARRY | X86_FLAG_PARITY |
+                                     X86_FLAG_AUX | X86_FLAG_ZERO |
+                                     X86_FLAG_SIGN | X86_FLAG_OVERFLOW;
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ds = 0;
+    memory[0] = 0xF7; memory[1] = 0xF3; /* DIV BX */
+    memory[2] = 0xF7; memory[3] = 0x36; /* DIV word [0x0100] */
+    memory[4] = 0x00; memory[5] = 0x01;
+    memory[6] = 0xF7; memory[7] = 0xF3; /* Divide by zero */
+    memory[8] = 0xF7; memory[9] = 0xF3; /* Quotient overflow */
+
+    cpu.dx = 1;
+    cpu.ax = 0;
+    cpu.bx = 0x0100;
+    cpu.flags |= preserved_flags;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0x0100 && cpu.dx == 0);
+    assert((cpu.flags & preserved_flags) == preserved_flags);
+
+    cpu.ip = 2;
+    cpu.dx = 0;
+    cpu.ax = 100;
+    memory[0x0100] = 7;
+    memory[0x0101] = 0;
+    cpu.flags = preserved_flags;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 14 && cpu.dx == 2);
+    assert((cpu.flags & preserved_flags) == preserved_flags);
+
+    cpu.ip = 6;
+    cpu.ax = 0x1234;
+    cpu.dx = 0x5678;
+    cpu.bx = 0;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.status == X86_STATUS_FAULT);
+    assert(strstr(trace, "divide error") != NULL);
+    assert(cpu.ax == 0x1234 && cpu.dx == 0x5678);
+
+    cpu.ip = 8;
+    cpu.status = X86_STATUS_RUNNING;
+    cpu.ax = 0;
+    cpu.dx = 1;
+    cpu.bx = 1;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.status == X86_STATUS_FAULT);
+    assert(strstr(trace, "divide error") != NULL);
+    assert(cpu.ax == 0 && cpu.dx == 1);
+}
+
+static void test_les_loads_register_and_es_from_memory(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[1024] = {0};
+    char trace[128];
+    const uint16_t preserved_flags = X86_FLAG_CARRY | X86_FLAG_ZERO;
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ds = 0x1000;
+    cpu.es = 0x2000;
+    memory[0] = 0xC4; memory[1] = 0x1E; /* LES BX, [0x0100] */
+    memory[2] = 0x00; memory[3] = 0x01;
+    memory[4] = 0x26; memory[5] = 0xC4; /* LES CX, ES:[0x0200] */
+    memory[6] = 0x0E; memory[7] = 0x00; memory[8] = 0x02;
+    memory[9] = 0xC4; memory[10] = 0xC0; /* Invalid register operand */
+    memory[0x10100] = 0x34; memory[0x10101] = 0x12;
+    memory[0x10102] = 0x9A; memory[0x10103] = 0x78;
+    memory[0x20200] = 0xEF; memory[0x20201] = 0xBE;
+    memory[0x20202] = 0x21; memory[0x20203] = 0x43;
+    cpu.flags |= preserved_flags;
+
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.bx == 0x1234 && cpu.es == 0x789A);
+    assert((cpu.flags & preserved_flags) == preserved_flags);
+
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.cx == 0xBEEF && cpu.es == 0x4321);
+    assert((cpu.flags & preserved_flags) == preserved_flags);
+
+    cpu.ax = 0x5678;
+    cpu.es = 0x9ABC;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.status == X86_STATUS_FAULT);
+    assert(strstr(trace, "LES requires a memory operand") != NULL);
+    assert(cpu.ax == 0x5678 && cpu.es == 0x9ABC);
+}
+
+static void test_shr_word_by_cl_register_and_memory_forms(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[1024] = {0};
+    char trace[128];
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ds = 0;
+    memory[0] = 0xD3; memory[1] = 0xEB; /* SHR BX, CL */
+    memory[2] = 0xD3; memory[3] = 0x2E; /* SHR word [0x0100], CL */
+    memory[4] = 0x00; memory[5] = 0x01;
+    memory[6] = 0xD3; memory[7] = 0xEB; /* SHR BX, CL */
+    memory[8] = 0xD3; memory[9] = 0xEB; /* SHR BX, CL */
+    memory[10] = 0xD3; memory[11] = 0xF3; /* Unsupported D3 /6 */
+
+    cpu.bx = 0x8001;
+    cpu.cx = 1;
+    cpu.flags |= X86_FLAG_AUX | X86_FLAG_ZERO | X86_FLAG_SIGN;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.bx == 0x4000);
+    assert((cpu.flags & (X86_FLAG_CARRY | X86_FLAG_OVERFLOW |
+                         X86_FLAG_PARITY | X86_FLAG_AUX)) ==
+           (X86_FLAG_CARRY | X86_FLAG_OVERFLOW |
+            X86_FLAG_PARITY | X86_FLAG_AUX));
+    assert((cpu.flags & (X86_FLAG_ZERO | X86_FLAG_SIGN)) == 0);
+
+    cpu.cx = 2;
+    memory[0x0100] = 0x03;
+    memory[0x0101] = 0x00;
+    cpu.flags = X86_FLAG_OVERFLOW | X86_FLAG_AUX;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(memory[0x0100] == 0 && memory[0x0101] == 0);
+    assert((cpu.flags & (X86_FLAG_CARRY | X86_FLAG_ZERO |
+                         X86_FLAG_PARITY | X86_FLAG_OVERFLOW |
+                         X86_FLAG_AUX)) ==
+           (X86_FLAG_CARRY | X86_FLAG_ZERO | X86_FLAG_PARITY |
+            X86_FLAG_OVERFLOW | X86_FLAG_AUX));
+
+    cpu.bx = 0xBEEF;
+    cpu.cx = 0x0020;
+    cpu.flags = X86_FLAG_CARRY | X86_FLAG_PARITY | X86_FLAG_AUX |
+                X86_FLAG_ZERO | X86_FLAG_SIGN | X86_FLAG_OVERFLOW;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.bx == 0xBEEF);
+    assert(cpu.flags == (X86_FLAG_CARRY | X86_FLAG_PARITY | X86_FLAG_AUX |
+                         X86_FLAG_ZERO | X86_FLAG_SIGN | X86_FLAG_OVERFLOW));
+
+    cpu.ip = 6;
+    cpu.bx = 0xFFFF;
+    cpu.cx = 17;
+    cpu.flags = X86_FLAG_CARRY | X86_FLAG_OVERFLOW | X86_FLAG_AUX;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.bx == 0);
+    assert((cpu.flags & (X86_FLAG_CARRY | X86_FLAG_OVERFLOW |
+                         X86_FLAG_AUX | X86_FLAG_ZERO)) ==
+           (X86_FLAG_CARRY | X86_FLAG_OVERFLOW |
+            X86_FLAG_AUX | X86_FLAG_ZERO));
+
+    cpu.ip = 8;
+    cpu.bx = 0x8000;
+    cpu.cx = 16;
+    cpu.flags = X86_FLAG_OVERFLOW;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.bx == 0);
+    assert((cpu.flags & (X86_FLAG_CARRY | X86_FLAG_OVERFLOW |
+                         X86_FLAG_ZERO | X86_FLAG_PARITY)) ==
+           (X86_FLAG_CARRY | X86_FLAG_OVERFLOW |
+            X86_FLAG_ZERO | X86_FLAG_PARITY));
+
+    cpu.ip = 10;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.status == X86_STATUS_FAULT);
+    assert(strstr(trace, "unsupported D3 group operation 6") != NULL);
+}
+
 static void test_segment_overrides_select_memory_segment(void) {
     X86Cpu cpu;
     static uint8_t memory[X86_MEMORY_SIZE];
@@ -726,15 +1110,24 @@ int main(void) {
     test_reset_vector();
     test_move_add_subtract_and_halt();
     test_relative_jump_and_unsupported_opcode();
+    test_cli_sti_toggle_interrupt_flag();
+    test_cld_std_toggle_direction_flag();
     test_inc_dec_and_loop_control_flow();
     test_bios_reads_floppy_sector_to_es_bx();
     test_bios_reports_invalid_sector();
     test_bios_requests_git_backed_hard_disk_read();
     test_generic_interrupt_iret_and_flags_stack();
     test_modrm_register_and_memory_moves();
+    test_move_segment_register_to_register_and_memory();
     test_stack_calls_and_returns();
     test_modrm_alu_results_and_flags();
     test_byte_register_memory_moves_and_alu();
+    test_adc_and_sbb_consume_carry_across_operand_sizes();
+    test_cbw_and_cwd_sign_extend_without_changing_flags();
+    test_unsigned_multiply_byte_and_word_forms();
+    test_unsigned_divide_word_register_memory_and_errors();
+    test_les_loads_register_and_es_from_memory();
+    test_shr_word_by_cl_register_and_memory_forms();
     test_segment_overrides_select_memory_segment();
     test_string_instructions_and_repeat_prefixes();
     puts("x86 CPU tests passed");

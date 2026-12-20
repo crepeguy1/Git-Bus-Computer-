@@ -160,7 +160,7 @@ The x86 prototype can store a raw, bootable 1.44 MiB floppy image in `pc-floppy.
 ```powershell
 python -m pc.run --init-boot-demo
 python -m pc.run --import-floppy C:\path\to\freedos.img
-python -m pc.run --steps 100 --batch-size 100 --trace
+python -m pc.run --steps 20 --batch-size 1 --trace
 ```
 
 The importer requires exactly 1,474,560 bytes and the standard `0x55AA` boot-sector signature. It does not download or bundle an operating system. The current BIOS supports only a limited CHS disk-read path, so importing an image does not imply that FreeDOS will boot; trace the first unsupported instruction or BIOS request to guide subsequent emulator work. Do not import or run an image while another process is modifying the same bus.

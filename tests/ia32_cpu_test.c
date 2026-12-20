@@ -66,6 +66,66 @@ static void test_jump_and_out_of_bounds_fault(void) {
     assert(strstr(trace, "out of bounds") != NULL);
 }
 
+static void test_cli_sti_toggle_interrupt_flag(void) {
+    IA32Cpu cpu;
+    uint8_t memory[] = {0xFA, 0xFB};
+    char trace[128];
+    const uint32_t preserved_flags =
+        IA32_FLAG_CARRY | IA32_FLAG_ZERO | IA32_FLAG_OVERFLOW;
+
+    ia32_cpu_reset(&cpu);
+    cpu.eflags |= IA32_FLAG_INTERRUPT | preserved_flags;
+    assert(ia32_step(&cpu, memory, sizeof(memory), trace, sizeof(trace)) == 1);
+    assert(strcmp(trace, "CLI") == 0);
+    assert((cpu.eflags & (IA32_FLAG_INTERRUPT | preserved_flags)) == preserved_flags);
+    assert(ia32_step(&cpu, memory, sizeof(memory), trace, sizeof(trace)) == 1);
+    assert(strcmp(trace, "STI") == 0);
+    assert((cpu.eflags & (IA32_FLAG_INTERRUPT | preserved_flags)) ==
+           (IA32_FLAG_INTERRUPT | preserved_flags));
+}
+
+static void test_cld_std_toggle_direction_flag(void) {
+    IA32Cpu cpu;
+    uint8_t memory[] = {0xFC, 0xFD};
+    char trace[128];
+    const uint32_t preserved_flags = IA32_FLAG_CARRY | IA32_FLAG_ZERO;
+
+    ia32_cpu_reset(&cpu);
+    cpu.eflags |= IA32_FLAG_DIRECTION | preserved_flags;
+    assert(ia32_step(&cpu, memory, sizeof(memory), trace, sizeof(trace)) == 1);
+    assert(strcmp(trace, "CLD") == 0);
+    assert((cpu.eflags & (IA32_FLAG_DIRECTION | preserved_flags)) == preserved_flags);
+    assert(ia32_step(&cpu, memory, sizeof(memory), trace, sizeof(trace)) == 1);
+    assert(strcmp(trace, "STD") == 0);
+    assert((cpu.eflags & (IA32_FLAG_DIRECTION | preserved_flags)) ==
+           (IA32_FLAG_DIRECTION | preserved_flags));
+}
+
+static void test_cwde_and_cdq_sign_extend_without_changing_flags(void) {
+    IA32Cpu cpu;
+    uint8_t memory[] = {0x98, 0x99};
+    char trace[128];
+    const uint32_t preserved_flags = IA32_FLAG_CARRY | IA32_FLAG_ZERO;
+
+    ia32_cpu_reset(&cpu);
+    cpu.regs[0] = 0x000080FF;
+    cpu.regs[2] = 0x12345678;
+    cpu.eflags |= preserved_flags;
+    assert(ia32_step(&cpu, memory, sizeof(memory), trace, sizeof(trace)) == 1);
+    assert(cpu.regs[0] == 0xFFFF80FF && cpu.regs[2] == 0x12345678);
+    assert((cpu.eflags & preserved_flags) == preserved_flags);
+    assert(ia32_step(&cpu, memory, sizeof(memory), trace, sizeof(trace)) == 1);
+    assert(cpu.regs[2] == UINT32_MAX);
+    assert((cpu.eflags & preserved_flags) == preserved_flags);
+
+    cpu.eip = 0;
+    cpu.regs[0] = 0x00007F42;
+    assert(ia32_step(&cpu, memory, sizeof(memory), trace, sizeof(trace)) == 1);
+    assert(cpu.regs[0] == 0x00007F42);
+    assert(ia32_step(&cpu, memory, sizeof(memory), trace, sizeof(trace)) == 1);
+    assert(cpu.regs[2] == 0);
+}
+
 static void test_rejects_truncated_instruction(void) {
     IA32Cpu cpu;
     uint8_t memory[] = {0xB8, 0x01, 0x02};
@@ -292,6 +352,9 @@ static void test_paging_enable_is_rejected(void) {
 int main(void) {
     test_32_bit_arithmetic_and_state_round_trip();
     test_jump_and_out_of_bounds_fault();
+    test_cli_sti_toggle_interrupt_flag();
+    test_cld_std_toggle_direction_flag();
+    test_cwde_and_cdq_sign_extend_without_changing_flags();
     test_rejects_truncated_instruction();
     test_absolute_memory_load_and_store();
     test_rejects_out_of_bounds_memory_access();

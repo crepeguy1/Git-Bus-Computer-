@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 ram.bin
 bus/target/
+other-files/
+docs/roadmap2.md
