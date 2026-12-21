@@ -1,6 +1,8 @@
 #ifndef GIT_CPU_H
 #define GIT_CPU_H
 
+/* Packed CPU state layout shared by the C instruction core and Rust runner. */
+
 #include <stdint.h>
 
 #define RAM_SIZE   4096

@@ -1,3 +1,5 @@
+"""Flash and run a short Fibonacci program on the original Git-backed 8-bit CPU."""
+
 from emulator import TinyGitCPU
 from git_ram import GitBusRAM
 

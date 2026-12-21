@@ -1,3 +1,5 @@
+"""Initialize and run the real-mode x86 PC against Git-backed chip images."""
+
 import argparse
 import os
 import re
@@ -16,6 +18,7 @@ CPU_LEGACY_STATE_SIZE = 40
 CPU_STATE_SIZE = 54
 RAM_IMAGE_SIZE = 1 << 20
 FLOPPY_IMAGE_SIZE = 1_474_560
+# The 14 words are AX..DI, CS/DS/SS/ES, IP, and FLAGS, followed by cycles/status.
 CPU_STATE_PREFIX = struct.Struct("<14HQB3x")
 CPU_STATE_EXTENSION = struct.Struct("<IIHI")
 STATUS_RUNNING = 0
@@ -122,6 +125,7 @@ def _read_gdt_segment(
 
 
 def _create_ia32_handoff_state(cpu_state: bytes, memory: bytes) -> bytes:
+    """Translate the saved 16-bit registers and GDT into the IA-32 CPU format."""
     registers, cycles, status = decode_cpu_state(cpu_state)
     if status != STATUS_HANDOFF:
         raise ValueError("16-bit CPU state is not at a protected-mode handoff")
@@ -157,6 +161,7 @@ def create_demo_machine() -> tuple[bytes, bytes]:
 
 
 def create_boot_demo_machine() -> tuple[bytes, bytes, bytes, bytes]:
+    """Build reset-vector firmware, interrupt stubs, a floppy, and a tiny kernel."""
     cpu_state, initial_memory = create_demo_machine()
     memory = bytearray(initial_memory)
     memory[0xFFFF0:0xFFFF5] = bytes([0xEA, 0x00, 0x00, 0x00, 0xF0])
@@ -176,6 +181,7 @@ def create_boot_demo_machine() -> tuple[bytes, bytes, bytes, bytes]:
         ]
     )
     memory[0xF0000:0xF0000 + len(bios)] = bios
+    # BIOS vectors point to tiny INT/IRET stubs; the Python supervisor handles them.
     memory[0xF0100:0xF0103] = bytes(
         [0xCD, BIOS_DISK_VECTOR, 0xCF]  # BIOS disk hypercall; IRET
     )
@@ -298,6 +304,7 @@ def _write_x86_descriptor(
 
 
 def build_runner(output_path: Path) -> None:
+    """Compile the C instruction engine into a temporary executable."""
     pc_dir = Path(__file__).resolve().parent
     command = [
         "gcc",
@@ -328,6 +335,7 @@ def _service_hdd_read(
     memory: bytearray,
     disk: GitSparseDevice,
 ) -> tuple[bytes, str]:
+    """Service INT 13h after the guest raises a disk-request status."""
     registers, cycles, status = decode_cpu_state(cpu_state)
     if status != STATUS_DISK_REQUEST:
         raise ValueError("CPU state does not contain a pending hard-disk read")
@@ -336,6 +344,7 @@ def _service_hdd_read(
     es = registers[11]
     function = ax >> 8
     count = ax & 0xFF
+    # BIOS INT 13h uses CHS: cylinder/head/sector are packed across CX and DX.
     sector = cx & 0x3F
     head = (dx >> 8) & 0xFF
     drive = dx & 0xFF
@@ -371,6 +380,7 @@ def _service_hdd_read(
 
     updated_registers = list(registers)
     updated_registers[0] = (error << 8) if error else count
+    # The interrupt frame stores FLAGS after the saved IP and CS words.
     return_flags_offset = (registers[4] + 4) & 0xFFFF
     return_flags_address = ((registers[10] << 4) + return_flags_offset) & 0xFFFFF
     return_flags = struct.unpack_from("<H", memory, return_flags_address)[0]
@@ -406,9 +416,11 @@ def run_batch(
     step_limit: int,
     trace: bool = False,
 ) -> tuple[str, str, int, int]:
+    """Run on temporary chip images, service BIOS requests, then snapshot to Git."""
     if step_limit < 1:
         raise ValueError("step_limit must be at least one")
 
+    # Read a consistent starting snapshot, run locally, and push the resulting state.
     cpu_state = upgrade_cpu_state(bytes(motherboard.read_chip(CPU_CHIP)))
     memory = bytes(motherboard.read_chip(RAM_CHIP, fetch_first=False))
     disk = bytes(motherboard.read_chip(FLOPPY_CHIP, fetch_first=False))
@@ -429,6 +441,7 @@ def run_batch(
         outputs = []
         executed_total = 0
         hdd = None
+        # Disk requests pause emulation so the host can supply sectors before resuming.
         while executed_total < step_limit:
             remaining = step_limit - executed_total
             command = [

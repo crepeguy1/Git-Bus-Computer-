@@ -1,3 +1,4 @@
+//! Runs the 8-bit Git-bus CPU and commits changed chip images in batches.
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -21,6 +22,8 @@ unsafe extern "C" {
 }
 
 
+// Keeps the repository location and branch together so every Git command
+// targets the same hardware bus.
 struct GitBus {
     repo_dir: String,
     branch: String,
@@ -34,6 +37,7 @@ impl GitBus {
         }
     }
 
+    // Run Git directly (without a shell); optional stdin carries binary chip data.
     fn git(&self, args: &[&str], stdin_bytes: Option<&[u8]>, extra_env: Option<(&str, &str)>) -> Result<Vec<u8>, String> {
         let mut cmd = Command::new("git");
         cmd.args(args)
@@ -66,6 +70,7 @@ impl GitBus {
     }
 
     fn read_chip(&self, name: &str, expected_len: usize) -> Result<Vec<u8>, String> {
+        // Hardware images have fixed sizes; missing tail bytes represent zeroes.
         let spec = format!("origin/{}:{}", self.branch, name);
         let mut data = self.git(&["show", &spec], None, None)?;
         data.resize(expected_len, 0);
@@ -73,6 +78,7 @@ impl GitBus {
     }
 
     fn commit_chips(&self, updates: &[(&str, &[u8])], message: &str) -> Result<String, String> {
+        // Retry each push from a freshly fetched parent if another device wins a race.
         for attempt in 0..4 {
             self.fetch()?;
             let remote_ref = format!("origin/{}", self.branch);
@@ -86,6 +92,7 @@ impl GitBus {
             let idx_str = tmp_idx.to_str().unwrap();
 
             let tree_sha = (|| -> Result<String, String> {
+                // Build a tree with only these chip paths changed; the worktree stays untouched.
                 self.git(&["read-tree", &parent], None, Some(("GIT_INDEX_FILE", idx_str)))?;
                 for (filename, bytes) in updates {
                     let blob_sha = String::from_utf8(
@@ -189,7 +196,7 @@ fn main() -> Result<(), String> {
         bus.fetch()?;
         let mut io = bus.read_chip("io.bin", 16)?;
 
-        // If Go DMA controller finished a sector transfer, refresh ram.bin & acknowledge
+        // DMA runs outside the CPU process; wait for its status, then reload RAM.
         if io[0x06] == 0x02 {
             println!("DMA transfer complete! Reloading ram.bin from Git bus...");
             ram = bus.read_chip("ram.bin", 4096)?;
@@ -218,6 +225,7 @@ fn main() -> Result<(), String> {
 
             let mut trace_buf = [0i8; 128];
             let dirty = unsafe {
+                // The C core edits these buffers and returns bits for changed chips.
                 cpu_step(
                     cpu.as_mut_ptr(),
                     ram.as_mut_ptr(),
@@ -250,6 +258,7 @@ fn main() -> Result<(), String> {
             }
         }
 
+        // No chip changed, so there is nothing to commit to Git this batch.
         if dirty_batch == 0 {
             continue;
         }

@@ -1,3 +1,4 @@
+/* File-based real-mode x86 harness used by the Python Git-bus supervisor. */
 #include "x86_cpu.h"
 
 #include <errno.h>

@@ -1,3 +1,5 @@
+"""Poll the committed VGA text buffer and render it in a native Tk window."""
+
 import argparse
 import os
 import subprocess
@@ -22,6 +24,7 @@ def decode_text_frame(memory: bytes) -> str:
         characters = []
         row_address = TEXT_VIDEO_ADDRESS + row * TEXT_COLUMNS * 2
         for column in range(TEXT_COLUMNS):
+            # VGA text cells interleave a CP437 character byte and an attribute byte.
             character = memory[row_address + column * 2]
             if character < 0x20 or character == 0x7F:
                 characters.append(" ")
@@ -77,6 +80,7 @@ def main() -> None:
 
     def refresh() -> None:
         try:
+            # The display reads the local fetched ref; it never writes guest memory.
             frame = decode_text_frame(
                 bytes(motherboard.read_chip(RAM_CHIP, fetch_first=False))
             )

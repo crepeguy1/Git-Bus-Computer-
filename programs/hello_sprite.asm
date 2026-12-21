@@ -1,4 +1,4 @@
-; hello_sprite.asm — Draws a 8x8 smiley sprite at (28, 12) on the 64x32 screen
+; Static graphics demo: draw an 8x8 smiley at (28, 12) on the 64x32 screen.
 
 start:
     CLS                     ; Clear vram.bin

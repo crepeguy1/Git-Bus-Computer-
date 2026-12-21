@@ -1,3 +1,5 @@
+"""Check bootstrap, bounds, and remote persistence for the original RAM device."""
+
 import subprocess
 import tempfile
 import unittest

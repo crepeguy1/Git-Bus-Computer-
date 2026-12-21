@@ -1,3 +1,4 @@
+/* Focused instruction, flag, segmentation, and serialization tests for IA-32. */
 #include "../pc/ia32_cpu.h"
 
 #include <assert.h>

@@ -1,3 +1,4 @@
+/* Implements a bounded real-mode x86 subset; unsupported instructions fault. */
 #include "x86_cpu.h"
 
 #include <stdio.h>
@@ -45,6 +46,7 @@ static uint16_t pop16(X86Cpu *cpu, const uint8_t *memory) {
 }
 
 uint32_t x86_physical_address(uint16_t segment, uint16_t offset) {
+    /* Real-mode addresses combine CS-like segments and offsets, then wrap at 1 MiB. */
     return (((uint32_t)segment << 4) + offset) & X86_ADDRESS_MASK;
 }
 
@@ -72,6 +74,7 @@ int x86_cpu_decode(X86Cpu *cpu, const uint8_t *state, size_t state_size) {
     }
 
     x86_cpu_reset(cpu);
+    /* These offsets are the persistent pc-cpu.bin format; keep encode in sync. */
     cpu->ax = read_u16_le(state + 0);
     cpu->cx = read_u16_le(state + 2);
     cpu->dx = read_u16_le(state + 4);
@@ -233,6 +236,7 @@ static int condition_true(const X86Cpu *cpu, uint8_t condition) {
 }
 
 static uint8_t fetch8(X86Cpu *cpu, const uint8_t *memory) {
+    /* Fetch from CS:IP and advance IP so the next byte belongs to this instruction. */
     uint8_t value = memory[x86_physical_address(cpu->cs, cpu->ip)];
     cpu->ip = (uint16_t)(cpu->ip + 1);
     return value;
@@ -261,6 +265,7 @@ static X86Rm16 decode_rm16(
     uint8_t modrm,
     int segment_override
 ) {
+    /* Decode the x86 ModR/M byte into either a register or a segment:offset address. */
     uint8_t mod = modrm >> 6;
     uint8_t rm = modrm & 7;
     X86Rm16 operand = {0};
@@ -1156,6 +1161,7 @@ static void execute_string_instruction(
             continue_repeat = repeat_prefix == 0xF3 ? zero : !zero;
         }
         if (continue_repeat) {
+            /* REP executes one element per step; keep IP on the prefix for tracing/resume. */
             cpu->ip = instruction_ip;
         }
     }
@@ -1176,6 +1182,7 @@ uint8_t x86_step(
     char *trace_out,
     uint32_t trace_cap
 ) {
+    /* Execute one instruction, update its trace text, and return its chip-change flags. */
     if (cpu->status != X86_STATUS_RUNNING) {
         snprintf(trace_out, trace_cap, "IDLE (status=0x%02X)", cpu->status);
         return 0;

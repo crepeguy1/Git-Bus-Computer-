@@ -1,3 +1,5 @@
+"""Verify VGA text memory is decoded into the native display's 80x25 frame."""
+
 import unittest
 
 from pc.display import TEXT_BYTES, TEXT_VIDEO_ADDRESS, decode_text_frame

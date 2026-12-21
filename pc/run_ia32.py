@@ -1,3 +1,5 @@
+"""Load, execute, and persist experimental 32-bit x86 code on the Git bus."""
+
 import argparse
 import mmap
 import os
@@ -54,6 +56,7 @@ def encode_cpu_state(
     gdtr_limit: int = 0,
     segments: tuple[tuple[int, int, int, int, int], ...] = DEFAULT_SEGMENTS,
 ) -> bytes:
+    """Pack registers in the byte layout shared with ``ia32_cpu.c``."""
     if len(registers) != 8:
         raise ValueError("CPU state requires eight 32-bit general registers")
     values = (*registers, eip, eflags)
@@ -346,9 +349,11 @@ def run_batch(
     step_limit: int,
     trace: bool = False,
 ) -> tuple[str, str, int, int]:
+    """Run from a contiguous RAM image, then commit only pages changed by the CPU."""
     if step_limit < 1:
         raise ValueError("step_limit must be at least one")
 
+    # CPU execution needs contiguous RAM; GitSparseDevice stores its changed pages.
     cpu_state = upgrade_cpu_state(bytes(motherboard.read_chip(CPU_CHIP)))
     _, _, _, _, status = decode_cpu_state(cpu_state)
     if status != STATUS_RUNNING:
@@ -372,6 +377,7 @@ def run_batch(
             raise RuntimeError(f"IA-32 runner failed:\n{exc.stderr}") from exc
 
         updated_cpu = cpu_path.read_bytes()
+        # Compare the resulting image to the fetched pages to keep zero pages sparse.
         with open(ram_path, "rb") as ram_file:
             with mmap.mmap(ram_file.fileno(), 0, access=mmap.ACCESS_READ) as updated_memory:
                 ram.update_from_image(updated_memory)

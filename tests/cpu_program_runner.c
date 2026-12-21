@@ -1,3 +1,4 @@
+/* Run the simple 8-bit CPU against temporary RAM for integration tests. */
 #include "../cpu/cpu.h"
 
 #include <stdio.h>

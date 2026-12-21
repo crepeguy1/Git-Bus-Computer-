@@ -1,3 +1,5 @@
+"""Check ray-caster movement and framebuffer output without starting the loop."""
+
 import math
 import unittest
 

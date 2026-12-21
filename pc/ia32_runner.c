@@ -1,3 +1,4 @@
+/* File-based harness that runs a bounded IA-32 batch and writes its state back. */
 #include "ia32_cpu.h"
 
 #include <errno.h>

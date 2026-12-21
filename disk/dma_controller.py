@@ -1,3 +1,5 @@
+"""Poll the Git-backed I/O registers and service sector-sized disk DMA requests."""
+
 import os
 import struct
 import sys
@@ -50,6 +52,7 @@ def main() -> None:
             f"sector={dma_sector} ram_addr=0x{dma_ram_addr:04X}"
         )
 
+        # Reject requests that would run past either the 128-sector disk or 4 KiB RAM.
         if dma_sector >= MAX_SECTORS or dma_ram_addr + SECTOR_SIZE > 4096:
             io_buf[0x02] = DMA_CMD_IDLE
             io_buf[0x06] = DMA_STATUS_ERR

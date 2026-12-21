@@ -1,3 +1,5 @@
+"""Verify label resolution and machine-code encoding in the 8-bit assembler."""
+
 import sys
 import unittest
 from pathlib import Path

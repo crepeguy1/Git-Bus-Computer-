@@ -1,3 +1,4 @@
+/* Implements one instruction per call and reports which Git-backed chips changed. */
 #include "cpu.h"
 #include <stdio.h>
 #include <string.h>
@@ -20,6 +21,10 @@ uint8_t cpu_step(
     char *trace_out,
     uint32_t trace_cap
 ) {
+    /*
+     * The toy ISA uses fixed four-byte instructions. PC is advanced before
+     * dispatch; each case adds RAM/VRAM/I/O bits when it changes those chips.
+     */
     if (cpu->status != STATUS_RUNNING) {
         snprintf(trace_out, trace_cap, "IDLE (status=0x%02X)", cpu->status);
         return 0;

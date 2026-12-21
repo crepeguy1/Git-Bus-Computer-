@@ -1,3 +1,5 @@
+"""Verify sparse Git pages, zero-filled reads, diffs, and capacity checks."""
+
 import subprocess
 import tempfile
 import unittest

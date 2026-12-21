@@ -1,3 +1,5 @@
+"""Run assembled 8-bit programs through the C CPU and Git-backed bus."""
+
 import os
 import shutil
 import subprocess

@@ -1,3 +1,5 @@
+"""Exercise IA-32 state, sparse RAM/disk, kernel boot, and batch persistence."""
+
 import os
 import struct
 import subprocess

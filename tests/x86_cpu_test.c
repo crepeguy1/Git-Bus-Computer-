@@ -1,3 +1,4 @@
+/* Real-mode instruction and BIOS-service regression tests for the x86 core. */
 #include "../pc/x86_cpu.h"
 
 #include <assert.h>

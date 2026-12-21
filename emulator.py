@@ -1,9 +1,13 @@
+"""Defines the small bytecode CPU used by the original Git-backed RAM demo."""
+
 from git_ram import GitBusRAM
 
 
 class TinyGitCPU:
     """
     A minimal 8-bit virtual machine whose entire memory space lives on GitBusRAM.
+    `pc` points to the next two-byte instruction; `acc` is its working value.
+    STORE and OUT call GitBusRAM, so each guest write becomes a Git commit.
 
     Memory Map:
       0x0000 - 0x003F : Program bytecode

@@ -1,3 +1,5 @@
+"""Initialize all 8-bit demo chips and install the built-in hexadecimal font."""
+
 import os
 import struct
 import subprocess

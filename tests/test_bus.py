@@ -1,3 +1,5 @@
+"""Exercise GitMotherboard commits, preservation, and concurrent-push handling."""
+
 import subprocess
 import tempfile
 import unittest

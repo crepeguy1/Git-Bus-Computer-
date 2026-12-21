@@ -1,4 +1,5 @@
 @echo off
+rem Start the original 8-bit demo after resetting its Git-backed hardware state.
 setlocal
 
 set "ROOT=%~dp0"

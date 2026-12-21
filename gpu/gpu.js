@@ -1,3 +1,4 @@
+// Browse Git-backed video/CPU snapshots or follow the latest branch state live.
 const THEMES = {
   green: { on: "#33ff66", off: "#07140b", glow: "rgba(51, 255, 102, 0.45)" },
   amber: { on: "#ffb000", off: "#170f02", glow: "rgba(255, 176, 0, 0.45)" },
@@ -21,6 +22,7 @@ let liveTimer = null;
 let viewRequestId = 0;
 let lastVram = new Uint8Array(256);
 
+// VRAM is a 64x32 one-bit image stored row-major, eight pixels per byte.
 function renderVRAM(vram) {
   lastVram = vram;
   const theme = THEMES[themeSelect.value] || THEMES.green;
@@ -46,6 +48,7 @@ function renderVRAM(vram) {
 }
 
 function renderCPU(cpuBytes) {
+  // These offsets match the original 8-bit CPU binary layout, not the newer PC CPU.
   const view = new DataView(cpuBytes.buffer);
   const pc = view.getUint16(0x00, true);
   const sp = view.getUint16(0x02, true);
@@ -127,6 +130,7 @@ async function loadCommitState(idx) {
       fetchRawChip(repo, c.sha, "vram.bin"),
       fetchRawChip(repo, c.sha, "cpu.bin"),
     ]);
+    // Ignore slow responses from an older selection after the user has moved on.
     if (requestId !== viewRequestId) return;
     renderVRAM(vram);
     renderCPU(cpu);
@@ -176,6 +180,7 @@ async function syncHistory(jumpToLatest = true) {
     const data = await res.json();
     if (requestId !== viewRequestId) return;
 
+    // GitHub returns newest-first; reverse for a chronological slider and omit setup noise.
     const valid = data.filter((c) => !c.commit.message.includes("#0000"));
     commits = valid.reverse();
 

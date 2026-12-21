@@ -1,3 +1,5 @@
+"""Read and atomically update named hardware-chip blobs on a Git branch."""
+
 import os
 import subprocess
 import tempfile
@@ -13,6 +15,13 @@ CHIP_SIZES = {
 
 
 class GitMotherboard:
+    """Interface to chip files stored on one Git branch.
+
+    Reads come from the fetched ``origin/<branch>`` ref. Writes create a Git
+    commit containing updated chip files and push it; they do not edit the
+    user's checked-out files.
+    """
+
     def __init__(self, repo_dir: str = ".", branch: str = "hw-bus"):
         self.repo_dir = os.path.abspath(repo_dir)
         self.branch = branch
@@ -40,6 +49,7 @@ class GitMotherboard:
         self.git("fetch", "origin", self.branch)
 
     def read_chip(self, chip_name: str, fetch_first: bool = True) -> bytearray:
+        """Return a mutable chip image, padding or truncating fixed-size chips."""
         if fetch_first:
             self.fetch()
         raw = self.git("show", f"origin/{self.branch}:{chip_name}")
@@ -59,8 +69,10 @@ class GitMotherboard:
         max_retries: int = 12,
     ) -> str:
         """
-        Atomically commit & push one or more updated .bin chip images to `hw-bus`.
-        Automatically retries if another hardware component pushed concurrently.
+        Atomically commit & push updated chip images without touching the worktree.
+
+        A temporary Git index builds the new tree from the branch's current
+        commit. If a concurrent device wins the push race, fetch and retry.
         """
         if max_retries < 1:
             raise ValueError("max_retries must be at least 1")
@@ -71,6 +83,7 @@ class GitMotherboard:
             parent_commit = self.git("rev-parse", remote_ref).decode().strip()
 
             with tempfile.TemporaryDirectory(prefix="git-bus-commit-") as temp_dir:
+                # A private index stages chip blobs without checking them out locally.
                 index_path = os.path.join(temp_dir, "index")
                 update_items = list(updates.items())
                 blob_paths = []

@@ -1,3 +1,4 @@
+/* Implements the experimental protected-mode 32-bit x86 instruction subset. */
 #include "ia32_cpu.h"
 
 #include <stdio.h>
@@ -58,6 +59,7 @@ int ia32_cpu_decode(IA32Cpu *cpu, const uint8_t *state, size_t state_size) {
         return 0;
     }
 
+    /* The byte offsets here are the Git-stored CPU format; encode must match them. */
     uint8_t status = state[48];
     if (status != IA32_STATUS_RUNNING &&
         status != IA32_STATUS_HALTED &&
@@ -122,6 +124,7 @@ static int segment_linear_address(
     uint32_t width,
     uint32_t *address
 ) {
+    /* Protected mode checks the cached segment's bounds before adding its base. */
     uint64_t linear = offset;
     if ((cpu->cr0 & IA32_CR0_PE) != 0) {
         const IA32Segment *segment = &cpu->segments[segment_index];
@@ -577,6 +580,7 @@ uint8_t ia32_step(
     char *trace_out,
     uint32_t trace_cap
 ) {
+    /* Execute one 32-bit instruction; invalid memory or unsupported opcodes fault. */
     if (cpu->status != IA32_STATUS_RUNNING) {
         snprintf(trace_out, trace_cap, "IDLE (status=0x%02X)", (unsigned)cpu->status);
         return 0;

@@ -1,3 +1,5 @@
+"""Assemble the fixed-width 8-bit ISA and optionally flash it to the Git bus."""
+
 import re
 import struct
 import sys

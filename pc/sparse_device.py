@@ -1,3 +1,5 @@
+"""Expose large PC devices as lazily loaded, page-sized Git blobs."""
+
 import subprocess
 from math import ceil
 from typing import TypeAlias
@@ -10,7 +12,11 @@ ImageBuffer: TypeAlias = bytes | bytearray | memoryview
 
 
 class GitSparseDevice:
-    """A lazily loaded, page-addressable device stored as Git blobs."""
+    """A page-addressable Git device; absent pages read as zero and dirty pages commit.
+
+    RAM and disk can be much larger than their contents. Keeping them in pages
+    means only changed pages need new Git blobs.
+    """
 
     def __init__(
         self,
@@ -50,6 +56,7 @@ class GitSparseDevice:
             raw = self.motherboard.git("show", spec)
         except subprocess.CalledProcessError as exc:
             stderr = exc.stderr or b""
+            # A missing sparse page is logical zero-filled storage; other Git errors matter.
             if b"does not exist in" not in stderr:
                 raise
             raw = bytes(self.page_size)
@@ -128,6 +135,7 @@ class GitSparseDevice:
                 f"Memory image must be exactly {self.capacity_bytes} bytes; got {len(image)}"
             )
         if not self._loaded_all:
+            # Load existing pages first so a zero-filled image cannot erase unseen data.
             self.read_image()
 
         view = memoryview(image)

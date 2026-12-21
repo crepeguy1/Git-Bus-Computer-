@@ -1,4 +1,5 @@
 @echo off
+rem Initialize the experimental x86 PC, import a floppy, and open the text display.
 setlocal
 
 set "ROOT=%~dp0"

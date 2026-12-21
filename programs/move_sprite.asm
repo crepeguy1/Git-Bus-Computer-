@@ -1,4 +1,4 @@
-; move_sprite.asm — Interactive WASD smiley controlled over Git commits!
+; Interactive graphics demo: move the XOR-drawn smiley with Git-backed WASD input.
 ; R0 = X position, R1 = Y position, R2 = last key, R3 = key compare / step (2px), R4 = zero
 
 start:

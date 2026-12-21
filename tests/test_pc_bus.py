@@ -1,3 +1,5 @@
+"""Integration tests for the real-mode PC, BIOS services, and protected-mode handoff."""
+
 import os
 import subprocess
 import tempfile

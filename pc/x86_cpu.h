@@ -1,6 +1,8 @@
 #ifndef GIT_RAM_X86_CPU_H
 #define GIT_RAM_X86_CPU_H
 
+/* Real-mode CPU state ABI, execution statuses, and the instruction-step API. */
+
 #include <stddef.h>
 #include <stdint.h>
 

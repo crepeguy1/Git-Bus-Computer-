@@ -1,4 +1,4 @@
-; Compute the first ten Fibonacci numbers into RAM at 0x0300..0x0309.
+; Demo for the 8-bit CPU: compute ten Fibonacci values into RAM at 0x0300..0x0309.
 ; R0 = previous, R1 = current, R2 = temporary, R3 = count,
 ; R4 = limit, R5 = one, R6:R7 = output pointer.
 

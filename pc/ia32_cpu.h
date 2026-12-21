@@ -1,6 +1,8 @@
 #ifndef GIT_RAM_IA32_CPU_H
 #define GIT_RAM_IA32_CPU_H
 
+/* IA-32 register state, cached segments, flags, and serialized-state interface. */
+
 #include <stddef.h>
 #include <stdint.h>
 

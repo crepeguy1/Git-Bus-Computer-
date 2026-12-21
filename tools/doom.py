@@ -1,3 +1,5 @@
+"""Render a small ray-cast maze into Git-backed VRAM and consume keyboard input."""
+
 import math
 import os
 import sys
@@ -64,9 +66,11 @@ def move_player(
 
 
 def render_frame(x: float, y: float, angle: float) -> bytes:
+    """Cast one grid ray per screen column and pack lit pixels into VRAM bytes."""
     frame = bytearray(HEIGHT * WIDTH // 8)
 
     for column in range(WIDTH):
+        # Spread rays across the field of view; grid stepping finds the first wall.
         ray_angle = angle + ((column + 0.5) / WIDTH - 0.5) * FOV
         ray_x = math.cos(ray_angle)
         ray_y = math.sin(ray_angle)
@@ -95,6 +99,7 @@ def render_frame(x: float, y: float, angle: float) -> bytes:
             if WORLD_MAP[map_y][map_x] == "#":
                 break
 
+        # A nonzero minimum prevents a zero-distance hit from drawing an infinite wall.
         distance = max(0.25, side_x - delta_x if hit_side == 0 else side_y - delta_y)
         wall_height = min(HEIGHT, int(HEIGHT / distance))
         wall_top = (HEIGHT - wall_height) // 2

@@ -1,3 +1,5 @@
+"""Translate local WASD key presses into Git-backed keyboard I/O registers."""
+
 import os
 import sys
 
@@ -51,6 +53,7 @@ def main() -> None:
             scancode = ord(ch)
             key_count += 1
             io_buf = mb.read_chip("io.bin", fetch_first=True)
+            # The guest polls byte 0 for the key and byte 1 for the pressed flag.
             io_buf[0x00] = scancode  # KEY_CODE
             io_buf[0x01] = 0x01      # KEY_STATE = pressed
 

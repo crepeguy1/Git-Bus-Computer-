@@ -1,3 +1,5 @@
+"""Materialize a RAM image locally while committing every guest write through Git."""
+
 import os
 import subprocess
 import tempfile
