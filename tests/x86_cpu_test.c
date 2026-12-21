@@ -82,6 +82,30 @@ static void test_move_add_subtract_and_halt(void) {
     assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 0);
 }
 
+static void test_cmp_ax_immediate_word(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[X86_SECTOR_SIZE] = {0};
+    char trace[128];
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ax = 0x1234;
+    memory[0] = 0x3D; memory[1] = 0x35; memory[2] = 0x12;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0x1234);
+    assert((cpu.flags & (X86_FLAG_CARRY | X86_FLAG_ZERO | X86_FLAG_SIGN)) ==
+           (X86_FLAG_CARRY | X86_FLAG_SIGN));
+    assert(strcmp(trace, "CMP AX, 0x1235") == 0);
+
+    cpu.ip = 0;
+    memory[1] = 0x34;
+    cpu.flags = X86_FLAG_CARRY | X86_FLAG_ZERO;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0x1234);
+    assert((cpu.flags & (X86_FLAG_CARRY | X86_FLAG_ZERO)) == X86_FLAG_ZERO);
+}
+
 static void test_xchg_ax_with_general_registers(void) {
     X86Cpu cpu;
     uint8_t memory[X86_MEMORY_SIZE] = {0};
@@ -593,6 +617,105 @@ static void test_stack_calls_and_returns(void) {
     assert(cpu.ip == 0x1234 && cpu.sp == 0x0FF6);
 }
 
+static void test_far_indirect_jump_from_memory(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[X86_SECTOR_SIZE] = {0};
+    char trace[128];
+    uint16_t pointer_offset;
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ss = 0x1000;
+    cpu.sp = 0x9000;
+    cpu.bp = 0x0100;
+    memory[0] = 0xFF; memory[1] = 0x6E; memory[2] = 0x5A; /* JMP far [BP+0x5A] */
+    pointer_offset = (uint16_t)(cpu.bp + 0x5A);
+    uint32_t pointer_address = x86_physical_address(cpu.ss, pointer_offset);
+    memory[pointer_address] = 0x34;
+    memory[pointer_address + 1] = 0x12;
+    memory[pointer_address + 2] = 0x00;
+    memory[pointer_address + 3] = 0x20;
+
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.cs == 0x2000 && cpu.ip == 0x1234 && cpu.sp == 0x9000);
+    assert(strcmp(trace, "JMP far m16:16") == 0);
+
+    cpu.status = X86_STATUS_RUNNING;
+    cpu.cs = 0;
+    cpu.ip = 0;
+    memory[1] = 0xEF; /* Register operands are invalid for FF /5. */
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.status == X86_STATUS_FAULT);
+    assert(strstr(trace, "far JMP requires a memory operand") != NULL);
+}
+
+static void test_near_indirect_jump_register_and_memory(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[X86_SECTOR_SIZE] = {0};
+    char trace[128];
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ds = 0x1000;
+    cpu.sp = 0x9000;
+    cpu.ax = 0x1234;
+    memory[0] = 0xFF; memory[1] = 0xE0; /* JMP AX */
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ip == 0x1234 && cpu.cs == 0 && cpu.sp == 0x9000);
+    assert(strcmp(trace, "JMP r/m16") == 0);
+
+    cpu.ip = 2;
+    memory[2] = 0xFF; memory[3] = 0x26; /* JMP word [0x0100] */
+    memory[4] = 0x00; memory[5] = 0x01;
+    memory[0x10100] = 0x78;
+    memory[0x10101] = 0x56;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ip == 0x5678 && cpu.cs == 0 && cpu.sp == 0x9000);
+    assert(strcmp(trace, "JMP r/m16") == 0);
+}
+
+static void test_segment_stack_operations(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[X86_SECTOR_SIZE] = {0};
+    char trace[128];
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ds = 0x4444;
+    cpu.es = 0x1111;
+    cpu.ss = 0x3000;
+    cpu.sp = 0x1000;
+    memory[0] = 0x06; /* PUSH ES */
+    memory[1] = 0x0E; /* PUSH CS */
+    memory[2] = 0x16; /* PUSH SS */
+    memory[3] = 0x1E; /* PUSH DS */
+    memory[4] = 0x1F; /* POP DS */
+    memory[5] = 0x17; /* POP SS */
+    memory[6] = 0x07; /* POP ES */
+    memory[7] = 0x07; /* POP ES */
+
+    for (uint8_t step = 0; step < 8; ++step) {
+        assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    }
+    assert(cpu.ds == 0x4444 && cpu.ss == 0x3000 && cpu.es == 0x1111);
+    assert(cpu.sp == 0x1000);
+    assert(test_read_u16_le(memory + 0x30FF8) == 0x4444);
+    assert(test_read_u16_le(memory + 0x30FFA) == 0x3000);
+    assert(test_read_u16_le(memory + 0x30FFC) == 0x0000);
+    assert(test_read_u16_le(memory + 0x30FFE) == 0x1111);
+
+    cpu.ip = 8;
+    cpu.sp = 0x0FF0;
+    memory[8] = 0x17; /* POP SS */
+    memory[0x30FF0] = 0x00;
+    memory[0x30FF1] = 0x50;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ss == 0x5000 && cpu.sp == 0x0FF2);
+}
+
 static void test_modrm_alu_results_and_flags(void) {
     X86Cpu cpu;
     static uint8_t memory[X86_MEMORY_SIZE];
@@ -1064,6 +1187,9 @@ static void test_shr_word_by_cl_register_and_memory_forms(void) {
     memory[6] = 0xD3; memory[7] = 0xEB; /* SHR BX, CL */
     memory[8] = 0xD3; memory[9] = 0xEB; /* SHR BX, CL */
     memory[10] = 0xD3; memory[11] = 0xF3; /* Unsupported D3 /6 */
+    memory[12] = 0xD1; memory[13] = 0xEE; /* SHR SI, 1 */
+    memory[14] = 0xD1; memory[15] = 0x2E; /* SHR word [0x0100], 1 */
+    memory[16] = 0x00; memory[17] = 0x01;
 
     cpu.bx = 0x8001;
     cpu.cx = 1;
@@ -1123,6 +1249,28 @@ static void test_shr_word_by_cl_register_and_memory_forms(void) {
     assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
     assert(cpu.status == X86_STATUS_FAULT);
     assert(strstr(trace, "unsupported D3 group operation 6") != NULL);
+
+    cpu.status = X86_STATUS_RUNNING;
+    cpu.ip = 12;
+    cpu.si = 0x8001;
+    cpu.flags = X86_FLAG_AUX | X86_FLAG_ZERO | X86_FLAG_SIGN;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.si == 0x4000);
+    assert((cpu.flags & (X86_FLAG_CARRY | X86_FLAG_OVERFLOW |
+                         X86_FLAG_PARITY | X86_FLAG_AUX |
+                         X86_FLAG_ZERO | X86_FLAG_SIGN)) ==
+           (X86_FLAG_CARRY | X86_FLAG_OVERFLOW |
+            X86_FLAG_PARITY | X86_FLAG_AUX));
+    assert(strcmp(trace, "SHR r/m16, 1") == 0);
+
+    cpu.ip = 14;
+    memory[0x0100] = 0x03;
+    memory[0x0101] = 0x80;
+    cpu.flags = X86_FLAG_AUX;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(memory[0x0100] == 0x01 && memory[0x0101] == 0x40);
+    assert((cpu.flags & (X86_FLAG_CARRY | X86_FLAG_OVERFLOW | X86_FLAG_AUX)) ==
+           (X86_FLAG_CARRY | X86_FLAG_OVERFLOW | X86_FLAG_AUX));
 }
 
 static void test_ror_byte_by_one_register_and_memory_forms(void) {
@@ -1323,6 +1471,7 @@ static void test_string_instructions_and_repeat_prefixes(void) {
 int main(void) {
     test_reset_vector();
     test_move_add_subtract_and_halt();
+    test_cmp_ax_immediate_word();
     test_xchg_ax_with_general_registers();
     test_xchg_byte_register_and_memory_operands();
     test_relative_jump_and_unsupported_opcode();
@@ -1337,6 +1486,9 @@ int main(void) {
     test_modrm_register_and_memory_moves();
     test_move_segment_register_to_register_and_memory();
     test_stack_calls_and_returns();
+    test_far_indirect_jump_from_memory();
+    test_near_indirect_jump_register_and_memory();
+    test_segment_stack_operations();
     test_modrm_alu_results_and_flags();
     test_byte_register_memory_moves_and_alu();
     test_adc_and_sbb_consume_carry_across_operand_sizes();

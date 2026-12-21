@@ -10,7 +10,7 @@ class PcTextDisplayTests(unittest.TestCase):
         last_cell = TEXT_VIDEO_ADDRESS + (25 * 80 - 1) * 2
         memory[last_cell:last_cell + 2] = b"Z\x07"
 
-        frame = decode_text_frame(memory)
+        frame = decode_text_frame(bytes(memory))
         rows = frame.splitlines()
 
         self.assertEqual(len(rows), 25)

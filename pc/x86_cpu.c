@@ -196,6 +196,15 @@ static uint16_t *segment16(X86Cpu *cpu, uint8_t index) {
     }
 }
 
+static const char *segment_name(uint8_t index) {
+    switch (index & 3) {
+        case 0: return "ES";
+        case 1: return "CS";
+        case 2: return "SS";
+        default: return "DS";
+    }
+}
+
 static int condition_true(const X86Cpu *cpu, uint8_t condition) {
     int carry = (cpu->flags & X86_FLAG_CARRY) != 0;
     int parity = (cpu->flags & X86_FLAG_PARITY) != 0;
@@ -1260,18 +1269,19 @@ uint8_t x86_step(
         }
         write_rm8(cpu, memory, operand, result);
         snprintf(trace_out, trace_cap, "ROR r/m8, 1");
-    } else if (opcode == 0xD3) {
+    } else if (opcode == 0xD1 || opcode == 0xD3) {
         uint8_t modrm = fetch8(cpu, memory);
         uint8_t operation = (modrm >> 3) & 7;
         if (operation != 5) {
             cpu->status = X86_STATUS_FAULT;
             snprintf(trace_out, trace_cap,
-                     "FAULT: unsupported D3 group operation %u", operation);
+                     "FAULT: unsupported D%X group operation %u",
+                     opcode & 0x0F, operation);
             return 1;
         }
 
         X86Rm16 operand = decode_rm16(cpu, memory, modrm, segment_override);
-        uint8_t count = (uint8_t)(cpu->cx & 0x1F);
+        uint8_t count = opcode == 0xD1 ? 1 : (uint8_t)(cpu->cx & 0x1F);
         if (count != 0) {
             uint16_t value = read_rm16(cpu, memory, operand);
             uint16_t result = count >= 16
@@ -1292,7 +1302,7 @@ uint8_t x86_step(
             }
             write_rm16(cpu, memory, operand, result);
         }
-        snprintf(trace_out, trace_cap, "SHR r/m16, CL");
+        snprintf(trace_out, trace_cap, opcode == 0xD1 ? "SHR r/m16, 1" : "SHR r/m16, CL");
     } else if (opcode == 0xF6 || opcode == 0xF7) {
         uint8_t modrm = fetch8(cpu, memory);
         uint8_t operation = (modrm >> 3) & 7;
@@ -1365,6 +1375,15 @@ uint8_t x86_step(
         cpu->cs = pop16(cpu, memory);
         cpu->flags = (uint16_t)(pop16(cpu, memory) | 0x0002);
         snprintf(trace_out, trace_cap, "IRET");
+    } else if (opcode == 0x06 || opcode == 0x0E ||
+               opcode == 0x16 || opcode == 0x1E) {
+        uint8_t index = (opcode >> 3) & 3;
+        push16(cpu, memory, *segment16(cpu, index));
+        snprintf(trace_out, trace_cap, "PUSH %s", segment_name(index));
+    } else if (opcode == 0x07 || opcode == 0x17 || opcode == 0x1F) {
+        uint8_t index = (opcode >> 3) & 3;
+        *segment16(cpu, index) = pop16(cpu, memory);
+        snprintf(trace_out, trace_cap, "POP %s", segment_name(index));
     } else if (opcode >= 0x50 && opcode <= 0x57) {
         uint8_t index = opcode - 0x50;
         push16(cpu, memory, *register16(cpu, index));
@@ -1612,6 +1631,10 @@ uint8_t x86_step(
         uint16_t immediate = fetch16(cpu, memory);
         sub_ax_imm16(cpu, immediate);
         snprintf(trace_out, trace_cap, "SUB AX, 0x%04X", immediate);
+    } else if (opcode == 0x3D) {
+        uint16_t immediate = fetch16(cpu, memory);
+        (void)execute_alu16(cpu, X86_ALU_CMP, cpu->ax, immediate);
+        snprintf(trace_out, trace_cap, "CMP AX, 0x%04X", immediate);
     } else if (opcode == 0xEB) {
         int8_t displacement = (int8_t)fetch8(cpu, memory);
         cpu->ip = (uint16_t)(cpu->ip + displacement);
@@ -1634,7 +1657,26 @@ uint8_t x86_step(
         uint8_t modrm = fetch8(cpu, memory);
         uint8_t operation = (modrm >> 3) & 7;
         X86Rm16 operand = decode_rm16(cpu, memory, modrm, segment_override);
-        if (opcode == 0xFF && operation == 2) {
+        if (opcode == 0xFF && operation == 5) {
+            if (operand.is_register) {
+                cpu->status = X86_STATUS_FAULT;
+                snprintf(trace_out, trace_cap,
+                         "FAULT: far JMP requires a memory operand");
+                return 1;
+            }
+            uint16_t target_ip = read_segment16(
+                memory, operand.segment, operand.offset
+            );
+            uint16_t target_cs = read_segment16(
+                memory, operand.segment, (uint16_t)(operand.offset + 2)
+            );
+            cpu->ip = target_ip;
+            cpu->cs = target_cs;
+            snprintf(trace_out, trace_cap, "JMP far m16:16");
+        } else if (opcode == 0xFF && operation == 4) {
+            cpu->ip = read_rm16(cpu, memory, operand);
+            snprintf(trace_out, trace_cap, "JMP r/m16");
+        } else if (opcode == 0xFF && operation == 2) {
             uint16_t target = read_rm16(cpu, memory, operand);
             push16(cpu, memory, cpu->ip);
             cpu->ip = target;
