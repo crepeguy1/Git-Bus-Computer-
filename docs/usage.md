@@ -142,7 +142,7 @@ Use the keyboard terminal for **W/S** to move and **A/D** to turn. View its outp
 
 ## Experimental x86 PC prototype
 
-This separate prototype stores `pc-cpu.bin`, `pc-ram.bin`, and `pc-floppy.img` on `hw-bus`, with sparse 4 KiB hard-disk pages under `pc/disk/`. Its instruction set is intentionally small; it has a minimal reset stub and BIOS-like INT 13h disk-read hooks, not a complete firmware/BIOS or operating system.
+This separate prototype stores `pc-cpu.bin`, `pc-ram.bin`, and `pc-floppy.img` on `hw-bus`, with sparse 4 KiB hard-disk pages under `pc/disk/`. Its instruction set is intentionally small; it has a minimal reset stub, limited INT 13h disk reads, and INT 10h page-0 teletype output, not a complete firmware/BIOS or operating system.
 
 The following commands **write commits to `origin/hw-bus`** and initialize/reset the x86 demo images:
 
@@ -163,7 +163,19 @@ python -m pc.run --import-floppy C:\path\to\freedos.img
 python -m pc.run --steps 20 --batch-size 1 --trace
 ```
 
-The importer requires exactly 1,474,560 bytes and the standard `0x55AA` boot-sector signature. It does not download or bundle an operating system. The current BIOS supports only a limited CHS disk-read path, so importing an image does not imply that FreeDOS will boot; trace the first unsupported instruction or BIOS request to guide subsequent emulator work. Do not import or run an image while another process is modifying the same bus.
+The importer requires exactly 1,474,560 bytes and the standard `0x55AA` boot-sector signature. It does not download or bundle an operating system. The current BIOS supports limited CHS disk reads and page-0 text teletype output; importing an image does not imply that FreeDOS will boot. Trace the first unsupported instruction or BIOS request to guide subsequent emulator work. Do not import or run an image while another process is modifying the same bus.
+
+### Open the native x86 PC display
+
+The x86 BIOS has a minimal text-mode teletype service (`INT 10h`, `AH=0Eh`) that writes to the guest's 80×25 text buffer at `B8000`. Start the display in another terminal:
+
+```powershell
+python -m pc.display --repo . --branch hw-bus
+```
+
+This opens a native desktop window and reads the locally tracked `origin/hw-bus` PC RAM every two seconds. Run the PC emulator in a separate terminal; its pushes update that local ref and display changes appear after each committed batch. The viewer does not fetch independently, avoiding competing Git operations while the emulator is pushing; run `git fetch origin hw-bus` to pick up changes made by another checkout. This is a text-mode viewer, not a general VGA adapter or 3D GPU.
+
+On Windows, [`start_pc_text_display.bat`](../start_pc_text_display.bat) automates a fresh text-display demo: it prompts before replacing PC CPU/RAM/floppy state and the demo kernel sector on `origin/hw-bus`, imports the local `other-files\144m\x86BOOT.img`, opens the display window, and runs 12,000 instructions. Stop any other emulator or process writing to `origin/hw-bus` before setup; the bus retries Git non-fast-forward conflicts, but a continuously changing branch can still prevent a push. Earlier Git commits are not rolled back if a later setup step fails. The current boot probe demonstrates text output only; it does not boot DOS or Windows.
 
 ### Boot a kernel from the Git-backed hard disk
 

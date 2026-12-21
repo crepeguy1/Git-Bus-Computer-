@@ -8,6 +8,8 @@ from pc.run import (
     CPU_CHIP,
     FLOPPY_CHIP,
     FLOPPY_IMAGE_SIZE,
+    BIOS_VIDEO_HANDLER_OFFSET,
+    BIOS_VIDEO_SERVICE_VECTOR,
     RAM_CHIP,
     STATUS_HALTED,
     build_runner,
@@ -42,6 +44,16 @@ class GitBusX86IntegrationTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls.runner_dir.cleanup()
+
+    def test_boot_demo_installs_bios_teletype_handler(self) -> None:
+        _, memory, _, _ = create_boot_demo_machine()
+
+        self.assertEqual(memory[0x40:0x44], bytes([0x20, 0x01, 0x00, 0xF0]))
+        handler = 0xF0000 + BIOS_VIDEO_HANDLER_OFFSET
+        self.assertEqual(
+            memory[handler:handler + 3],
+            bytes([0xCD, BIOS_VIDEO_SERVICE_VECTOR, 0xCF]),
+        )
 
     def make_motherboard(self, root: Path) -> tuple[GitMotherboard, Path]:
         remote = root / "remote.git"

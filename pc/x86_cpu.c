@@ -907,6 +907,102 @@ static void bios_disk_service(
              count, cylinder, head, sector);
 }
 
+#define X86_BIOS_CURSOR_OFFSET 0x450
+#define X86_TEXT_VIDEO_ADDRESS 0xB8000
+#define X86_TEXT_COLUMNS 80
+#define X86_TEXT_ROWS 25
+#define X86_TEXT_ATTRIBUTE 0x07
+
+static void bios_video_scroll(uint8_t *memory) {
+    const uint32_t row_bytes = X86_TEXT_COLUMNS * 2;
+    memmove(
+        memory + X86_TEXT_VIDEO_ADDRESS,
+        memory + X86_TEXT_VIDEO_ADDRESS + row_bytes,
+        (X86_TEXT_ROWS - 1) * row_bytes
+    );
+    for (uint32_t column = 0; column < X86_TEXT_COLUMNS; ++column) {
+        uint32_t address = X86_TEXT_VIDEO_ADDRESS +
+                           (X86_TEXT_ROWS - 1) * row_bytes + column * 2;
+        memory[address] = ' ';
+        memory[address + 1] = X86_TEXT_ATTRIBUTE;
+    }
+}
+
+static void bios_video_advance(
+    uint8_t *memory,
+    uint8_t *row,
+    uint8_t *column
+) {
+    *column = (uint8_t)(*column + 1);
+    if (*column >= X86_TEXT_COLUMNS) {
+        *column = 0;
+        *row = (uint8_t)(*row + 1);
+    }
+    if (*row >= X86_TEXT_ROWS) {
+        bios_video_scroll(memory);
+        *row = X86_TEXT_ROWS - 1;
+    }
+}
+
+static void bios_video_service(
+    X86Cpu *cpu,
+    uint8_t *memory,
+    char *trace_out,
+    uint32_t trace_cap
+) {
+    uint8_t function = (uint8_t)(cpu->ax >> 8);
+    if (function != 0x0E || (cpu->bx >> 8) != 0) {
+        cpu->status = X86_STATUS_FAULT;
+        snprintf(trace_out, trace_cap,
+                 "FAULT: unsupported BIOS INT 10h function/page");
+        return;
+    }
+
+    uint8_t column = memory[X86_BIOS_CURSOR_OFFSET];
+    uint8_t row = memory[X86_BIOS_CURSOR_OFFSET + 1];
+    if (column >= X86_TEXT_COLUMNS || row >= X86_TEXT_ROWS) {
+        cpu->status = X86_STATUS_FAULT;
+        snprintf(trace_out, trace_cap,
+                 "FAULT: invalid BIOS text cursor position");
+        return;
+    }
+
+    uint8_t character = (uint8_t)cpu->ax;
+    if (character == '\r') {
+        column = 0;
+    } else if (character == '\n') {
+        row = (uint8_t)(row + 1);
+        if (row >= X86_TEXT_ROWS) {
+            bios_video_scroll(memory);
+            row = X86_TEXT_ROWS - 1;
+        }
+    } else if (character == '\b') {
+        if (column > 0) {
+            column--;
+        }
+    } else if (character == '\t') {
+        uint8_t spaces = (uint8_t)(8 - (column & 7));
+        while (spaces-- > 0) {
+            uint32_t address = X86_TEXT_VIDEO_ADDRESS +
+                ((uint32_t)row * X86_TEXT_COLUMNS + column) * 2;
+            memory[address] = ' ';
+            memory[address + 1] = X86_TEXT_ATTRIBUTE;
+            bios_video_advance(memory, &row, &column);
+        }
+    } else {
+        uint32_t address = X86_TEXT_VIDEO_ADDRESS +
+            ((uint32_t)row * X86_TEXT_COLUMNS + column) * 2;
+        memory[address] = character;
+        memory[address + 1] = X86_TEXT_ATTRIBUTE;
+        bios_video_advance(memory, &row, &column);
+    }
+
+    memory[X86_BIOS_CURSOR_OFFSET] = column;
+    memory[X86_BIOS_CURSOR_OFFSET + 1] = row;
+    snprintf(trace_out, trace_cap,
+             "BIOS INT 10h teletype AL=0x%02X", character);
+}
+
 static int protected_code_target(
     const X86Cpu *cpu,
     const uint8_t *memory,
@@ -1117,6 +1213,13 @@ uint8_t x86_step(
         );
     } else if (opcode == 0x90) {
         snprintf(trace_out, trace_cap, "NOP");
+    } else if (opcode >= 0x91 && opcode <= 0x97) {
+        uint8_t register_index = opcode - 0x90;
+        uint16_t *value = register16(cpu, register_index);
+        uint16_t accumulator = cpu->ax;
+        cpu->ax = *value;
+        *value = accumulator;
+        snprintf(trace_out, trace_cap, "XCHG AX, r%u", register_index);
     } else if (opcode == 0xFA) {
         cpu->flags &= (uint16_t)~X86_FLAG_INTERRUPT;
         snprintf(trace_out, trace_cap, "CLI");
@@ -1135,6 +1238,28 @@ uint8_t x86_step(
     } else if (opcode == 0x99) {
         cpu->dx = (cpu->ax & 0x8000) != 0 ? 0xFFFF : 0;
         snprintf(trace_out, trace_cap, "CWD");
+    } else if (opcode == 0xD0) {
+        uint8_t modrm = fetch8(cpu, memory);
+        uint8_t operation = (modrm >> 3) & 7;
+        if (operation != 1) {
+            cpu->status = X86_STATUS_FAULT;
+            snprintf(trace_out, trace_cap,
+                     "FAULT: unsupported D0 group operation %u", operation);
+            return 1;
+        }
+
+        X86Rm16 operand = decode_rm16(cpu, memory, modrm, segment_override);
+        uint8_t value = read_rm8(cpu, memory, operand);
+        uint8_t result = (uint8_t)((value >> 1) | (value << 7));
+        cpu->flags &= (uint16_t)~(X86_FLAG_CARRY | X86_FLAG_OVERFLOW);
+        if ((value & 1) != 0) {
+            cpu->flags |= X86_FLAG_CARRY;
+        }
+        if (((result >> 7) ^ (result >> 6)) != 0) {
+            cpu->flags |= X86_FLAG_OVERFLOW;
+        }
+        write_rm8(cpu, memory, operand, result);
+        snprintf(trace_out, trace_cap, "ROR r/m8, 1");
     } else if (opcode == 0xD3) {
         uint8_t modrm = fetch8(cpu, memory);
         uint8_t operation = (modrm >> 3) & 7;
@@ -1171,8 +1296,9 @@ uint8_t x86_step(
     } else if (opcode == 0xF6 || opcode == 0xF7) {
         uint8_t modrm = fetch8(cpu, memory);
         uint8_t operation = (modrm >> 3) & 7;
+        int is_byte_divide = opcode == 0xF6 && operation == 6;
         int is_word_divide = opcode == 0xF7 && operation == 6;
-        if (operation != 4 && !is_word_divide) {
+        if (operation != 4 && !is_byte_divide && !is_word_divide) {
             cpu->status = X86_STATUS_FAULT;
             snprintf(trace_out, trace_cap,
                      "FAULT: unsupported %s group operation %u",
@@ -1193,6 +1319,18 @@ uint8_t x86_step(
             cpu->ax = (uint16_t)(dividend / divisor);
             cpu->dx = (uint16_t)(dividend % divisor);
             snprintf(trace_out, trace_cap, "DIV r/m16");
+        } else if (is_byte_divide) {
+            uint8_t divisor = read_rm8(cpu, memory, operand);
+            uint16_t dividend = cpu->ax;
+            if (divisor == 0 || dividend / divisor > 0xFF) {
+                cpu->status = X86_STATUS_FAULT;
+                snprintf(trace_out, trace_cap,
+                         "FAULT: divide error in DIV r/m8");
+                return 1;
+            }
+            set_al(cpu, (uint8_t)(dividend / divisor));
+            set_ah(cpu, (uint8_t)(dividend % divisor));
+            snprintf(trace_out, trace_cap, "DIV r/m8");
         } else if (opcode == 0xF6) {
             uint16_t product = (uint16_t)(uint8_t)cpu->ax *
                                read_rm8(cpu, memory, operand);
@@ -1254,11 +1392,38 @@ uint8_t x86_step(
         uint8_t index = opcode - 0xB0;
         set_register8(cpu, index, immediate);
         snprintf(trace_out, trace_cap, "MOV r8, 0x%02X", immediate);
-    } else if (opcode == 0x88 || opcode == 0x8A || opcode == 0xC6) {
+    } else if (opcode == 0xC4) {
         uint8_t modrm = fetch8(cpu, memory);
         uint8_t register_index = (modrm >> 3) & 7;
         X86Rm16 operand = decode_rm16(cpu, memory, modrm, segment_override);
-        if (opcode == 0x88) {
+        if (operand.is_register) {
+            cpu->status = X86_STATUS_FAULT;
+            snprintf(trace_out, trace_cap,
+                     "FAULT: LES requires a memory operand");
+            return 1;
+        }
+
+        uint16_t offset = read_segment16(
+            memory, operand.segment, operand.offset
+        );
+        uint16_t segment = read_segment16(
+            memory, operand.segment, (uint16_t)(operand.offset + 2)
+        );
+        *register16(cpu, register_index) = offset;
+        cpu->es = segment;
+        snprintf(trace_out, trace_cap, "LES r%u, m16:16", register_index);
+    } else if (opcode == 0x86 || opcode == 0x88 ||
+               opcode == 0x8A || opcode == 0xC6) {
+        uint8_t modrm = fetch8(cpu, memory);
+        uint8_t register_index = (modrm >> 3) & 7;
+        X86Rm16 operand = decode_rm16(cpu, memory, modrm, segment_override);
+        if (opcode == 0x86) {
+            uint8_t rm_value = read_rm8(cpu, memory, operand);
+            uint8_t register_value = register8_value(cpu, register_index);
+            write_rm8(cpu, memory, operand, register_value);
+            set_register8(cpu, register_index, rm_value);
+            snprintf(trace_out, trace_cap, "XCHG r/m8, r8");
+        } else if (opcode == 0x88) {
             write_rm8(cpu, memory, operand, register8_value(cpu, register_index));
             snprintf(trace_out, trace_cap, "MOV r/m8, r8");
         } else if (opcode == 0x8A) {
@@ -1525,6 +1690,8 @@ uint8_t x86_step(
         uint8_t vector = fetch8(cpu, memory);
         if (vector == X86_BIOS_DISK_VECTOR) {
             bios_disk_service(cpu, memory, disk, disk_size, trace_out, trace_cap);
+        } else if (vector == X86_BIOS_VIDEO_VECTOR) {
+            bios_video_service(cpu, memory, trace_out, trace_cap);
         } else {
             uint32_t vector_address = (uint32_t)vector * 4;
             uint16_t target_ip = read_u16_le(memory + vector_address);

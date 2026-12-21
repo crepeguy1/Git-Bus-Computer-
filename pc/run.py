@@ -24,6 +24,8 @@ STATUS_HANDOFF = 2
 STATUS_DISK_REQUEST = 3
 STATUS_FAULT = 0xFF
 BIOS_DISK_VECTOR = 0xF1
+BIOS_VIDEO_SERVICE_VECTOR = 0xF0
+BIOS_VIDEO_HANDLER_OFFSET = 0x0120
 DISK_DEVICE = "disk"
 DISK_SECTOR_SIZE = 512
 HDD_HEAD_COUNT = 255
@@ -178,6 +180,13 @@ def create_boot_demo_machine() -> tuple[bytes, bytes, bytes, bytes]:
         [0xCD, BIOS_DISK_VECTOR, 0xCF]  # BIOS disk hypercall; IRET
     )
     struct.pack_into("<HH", memory, 0x13 * 4, 0x0100, 0xF000)
+    memory[0xF0000 + BIOS_VIDEO_HANDLER_OFFSET:
+           0xF0000 + BIOS_VIDEO_HANDLER_OFFSET + 3] = bytes(
+        [0xCD, BIOS_VIDEO_SERVICE_VECTOR, 0xCF]
+    )
+    struct.pack_into(
+        "<HH", memory, 0x10 * 4, BIOS_VIDEO_HANDLER_OFFSET, 0xF000
+    )
 
     boot_sector = bytearray(512)
     boot_sector[:27] = bytes(

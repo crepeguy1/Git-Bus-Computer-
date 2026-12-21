@@ -23,6 +23,7 @@
 #define X86_FLAG_OVERFLOW 0x0800
 
 #define X86_BIOS_DISK_VECTOR 0xF1
+#define X86_BIOS_VIDEO_VECTOR 0xF0
 
 typedef enum {
     X86_STATUS_RUNNING = 0,

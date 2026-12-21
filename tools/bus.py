@@ -1,6 +1,7 @@
 import os
 import subprocess
 import tempfile
+import time
 
 CHIP_SIZES = {
     "cpu.bin": 16,
@@ -55,12 +56,15 @@ class GitMotherboard:
         self,
         updates: dict[str, bytes],
         message: str,
-        max_retries: int = 4,
+        max_retries: int = 12,
     ) -> str:
         """
         Atomically commit & push one or more updated .bin chip images to `hw-bus`.
         Automatically retries if another hardware component pushed concurrently.
         """
+        if max_retries < 1:
+            raise ValueError("max_retries must be at least 1")
+
         for attempt in range(max_retries):
             self.fetch()
             remote_ref = f"origin/{self.branch}"
@@ -115,7 +119,20 @@ class GitMotherboard:
             try:
                 self.git("push", "origin", f"{new_commit}:refs/heads/{self.branch}")
                 return new_commit
-            except subprocess.CalledProcessError:
-                if attempt == max_retries - 1:
-                    raise
+            except subprocess.CalledProcessError as error:
+                output = b"\n".join(
+                    part for part in (error.stdout, error.stderr) if part
+                )
+                details = output.decode("utf-8", errors="replace").strip()
+                retryable = any(
+                    marker in output.lower()
+                    for marker in (b"fetch first", b"non-fast-forward", b"stale info")
+                )
+                if not retryable or attempt == max_retries - 1:
+                    reason = details or str(error)
+                    raise RuntimeError(
+                        f"Git push to origin/{self.branch} failed "
+                        f"after {attempt + 1} attempt(s):\n{reason}"
+                    ) from error
+                time.sleep(min(0.25 * (2**attempt), 2.0))
         raise RuntimeError("Unreachable")

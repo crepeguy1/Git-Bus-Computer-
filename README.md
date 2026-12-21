@@ -138,7 +138,9 @@ Use **W/S** to move and **A/D** to turn. View the output with `gpu/index.html`. 
 
 The x86 experiment is integrated with the same `hw-bus` branch, independently of the original 8-bit CPU. It stores a 54-byte x86 register image in `pc-cpu.bin`, 1 MiB of real-mode memory in `pc-ram.bin`, and a 1.44 MiB floppy image in `pc-floppy.img`. The boot sector loads a second stage; that guest code requests a kernel sector through the emulated disk-read hook, enters protected mode, and hands CPU and RAM state to the separate 32-bit IA-32 core.
 
-This is a limited one-way boot-time bridge, not a unified CPU or complete BIOS/bootable PC. The emulator still lacks general PC peripherals, paging, interrupts, most x86 instructions, a compatible operating system, and game compatibility.
+This is a limited one-way boot-time bridge, not a unified CPU or complete BIOS/bootable PC. The emulator still lacks general PC peripherals, paging, hardware interrupt delivery and exceptions, most x86 instructions, a compatible operating system, and game compatibility.
+
+For the x86 PC, `python -m pc.display --repo . --branch hw-bus` opens a separate native text window. The current BIOS teletype writes to the Git-backed 80×25 text buffer in `pc-ram.bin`; the window only displays that text state and is not a VGA graphics accelerator. This is separate from the original computer's browser-based CRT monitor. On Windows, [`start_pc_text_display.bat`](start_pc_text_display.bat) confirms before resetting the PC demo state, imports the local boot image, opens the display, and runs the current 12,000-instruction text-output probe. It writes commits to `origin/hw-bus` and does not boot DOS or Windows.
 
 ### Experimental Halo PC Minimum Hardware Profile
 

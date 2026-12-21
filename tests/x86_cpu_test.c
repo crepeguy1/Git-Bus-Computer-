@@ -18,6 +18,32 @@ static void install_bios_disk_handler(uint8_t *memory) {
     memory[0xF0102] = 0xCF;
 }
 
+static void install_bios_video_handler(uint8_t *memory) {
+    memory[0x10 * 4] = 0x20;
+    memory[0x10 * 4 + 1] = 0x01;
+    memory[0x10 * 4 + 2] = 0x00;
+    memory[0x10 * 4 + 3] = 0xF0;
+    memory[0xF0120] = 0xCD;
+    memory[0xF0121] = X86_BIOS_VIDEO_VECTOR;
+    memory[0xF0122] = 0xCF;
+}
+
+static void call_bios_teletype(
+    X86Cpu *cpu,
+    uint8_t *memory,
+    const uint8_t *disk,
+    uint8_t character,
+    char *trace,
+    uint32_t trace_cap
+) {
+    cpu->ip = 0;
+    cpu->ax = (uint16_t)(0x0E00 | character);
+    for (uint8_t step = 0; step < 3; ++step) {
+        assert(x86_step(cpu, memory, disk, X86_SECTOR_SIZE,
+                        trace, trace_cap) == 1);
+    }
+}
+
 static void test_reset_vector(void) {
     X86Cpu cpu;
     x86_cpu_reset(&cpu);
@@ -54,6 +80,59 @@ static void test_move_add_subtract_and_halt(void) {
     assert(cpu.status == X86_STATUS_HALTED);
     assert(cpu.cycles == 4);
     assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 0);
+}
+
+static void test_xchg_ax_with_general_registers(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[X86_SECTOR_SIZE] = {0};
+    char trace[128];
+    const uint16_t flags = X86_FLAG_CARRY | X86_FLAG_ZERO | X86_FLAG_OVERFLOW;
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    memory[0] = 0x91; /* XCHG AX, CX */
+    memory[1] = 0x96; /* XCHG AX, SI */
+    cpu.ax = 0x1234;
+    cpu.cx = 0xABCD;
+    cpu.si = 0x5678;
+    cpu.flags |= flags;
+
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0xABCD && cpu.cx == 0x1234);
+    assert(cpu.flags == (uint16_t)(0x0002 | flags));
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0x5678 && cpu.si == 0xABCD);
+    assert(cpu.flags == (uint16_t)(0x0002 | flags));
+}
+
+static void test_xchg_byte_register_and_memory_operands(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[X86_SECTOR_SIZE] = {0};
+    char trace[128];
+    const uint16_t flags = X86_FLAG_CARRY | X86_FLAG_ZERO | X86_FLAG_OVERFLOW;
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ds = 0;
+    memory[0] = 0x86; memory[1] = 0xC3; /* XCHG AL, BL */
+    memory[2] = 0x86; memory[3] = 0x0E; /* XCHG CL, [0x0100] */
+    memory[4] = 0x00; memory[5] = 0x01;
+    memory[6] = 0x86; memory[7] = 0xC0; /* XCHG AL, AL */
+    cpu.ax = 0xAB12;
+    cpu.bx = 0x0034;
+    cpu.cx = 0x005A;
+    memory[0x0100] = 0xA5;
+    cpu.flags |= flags;
+
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert((cpu.ax & 0x00FF) == 0x34 && (cpu.bx & 0x00FF) == 0x12);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert((cpu.cx & 0x00FF) == 0xA5 && memory[0x0100] == 0x5A);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert((cpu.ax & 0x00FF) == 0x34);
+    assert(cpu.flags == (uint16_t)(0x0002 | flags));
 }
 
 static void test_relative_jump_and_unsupported_opcode(void) {
@@ -288,6 +367,53 @@ static void test_bios_requests_git_backed_hard_disk_read(void) {
     x86_cpu_encode(&cpu, state);
     assert(x86_cpu_decode(&cpu, state, sizeof(state)) == 1);
     assert(cpu.status == X86_STATUS_DISK_REQUEST);
+}
+
+static void test_bios_teletype_writes_text_video_memory(void) {
+    X86Cpu cpu;
+    static uint8_t memory[X86_MEMORY_SIZE];
+    uint8_t disk[X86_SECTOR_SIZE] = {0};
+    char trace[128];
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ss = 0;
+    cpu.sp = 0x9000;
+    cpu.flags = X86_FLAG_INTERRUPT | 0x0002;
+    memory[0] = 0xCD;
+    memory[1] = 0x10;
+    install_bios_video_handler(memory);
+
+    call_bios_teletype(&cpu, memory, disk, 'A', trace, sizeof(trace));
+    assert(cpu.cs == 0 && cpu.sp == 0x9000);
+    assert(memory[0xB8000] == 'A' && memory[0xB8001] == 0x07);
+    assert(memory[0x450] == 1 && memory[0x451] == 0);
+    assert((cpu.flags & X86_FLAG_INTERRUPT) != 0);
+
+    call_bios_teletype(&cpu, memory, disk, '\n', trace, sizeof(trace));
+    assert(memory[0x450] == 1 && memory[0x451] == 1);
+    call_bios_teletype(&cpu, memory, disk, '\r', trace, sizeof(trace));
+    assert(memory[0x450] == 0 && memory[0x451] == 1);
+    call_bios_teletype(&cpu, memory, disk, 'B', trace, sizeof(trace));
+    assert(memory[0xB80A0] == 'B' && memory[0xB80A1] == 0x07);
+
+    memory[0xB8000] = 'Q';
+    memory[0xB8001] = 0x07;
+    memory[0x450] = 79;
+    memory[0x451] = 24;
+    call_bios_teletype(&cpu, memory, disk, 'Z', trace, sizeof(trace));
+    assert(memory[0xB8000] == 'B');
+    assert(memory[0xB8EFE] == 'Z');
+    assert(memory[0xB8EFF] == 0x07);
+    assert(memory[0xB8F00] == ' ' && memory[0xB8F01] == 0x07);
+    assert(memory[0x450] == 0 && memory[0x451] == 24);
+
+    cpu.ip = 0;
+    cpu.ax = 0x0200;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.status == X86_STATUS_FAULT);
+    assert(strstr(trace, "unsupported BIOS INT 10h function") != NULL);
 }
 
 static void test_generic_interrupt_iret_and_flags_stack(void) {
@@ -833,6 +959,57 @@ static void test_unsigned_divide_word_register_memory_and_errors(void) {
     assert(cpu.ax == 0 && cpu.dx == 1);
 }
 
+static void test_unsigned_divide_byte_register_memory_and_errors(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[X86_SECTOR_SIZE] = {0};
+    char trace[128];
+    const uint16_t preserved_flags = X86_FLAG_CARRY | X86_FLAG_PARITY |
+                                     X86_FLAG_AUX | X86_FLAG_ZERO |
+                                     X86_FLAG_SIGN | X86_FLAG_OVERFLOW;
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ds = 0;
+    memory[0] = 0xF6; memory[1] = 0xF3; /* DIV BL */
+    memory[2] = 0xF6; memory[3] = 0x36; /* DIV byte [0x0100] */
+    memory[4] = 0x00; memory[5] = 0x01;
+    memory[6] = 0xF6; memory[7] = 0xF3; /* Divide by zero */
+    memory[8] = 0xF6; memory[9] = 0xF3; /* Quotient overflow */
+
+    cpu.ax = 0x0123;
+    cpu.bx = 0x0010;
+    cpu.flags |= preserved_flags;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0x0312);
+    assert((cpu.flags & preserved_flags) == preserved_flags);
+
+    cpu.ip = 2;
+    cpu.ax = 0x0065;
+    memory[0x0100] = 7;
+    cpu.flags = preserved_flags;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.ax == 0x030E);
+    assert((cpu.flags & preserved_flags) == preserved_flags);
+
+    cpu.ip = 6;
+    cpu.ax = 0x1234;
+    cpu.bx = 0;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.status == X86_STATUS_FAULT);
+    assert(strstr(trace, "divide error") != NULL);
+    assert(cpu.ax == 0x1234);
+
+    cpu.ip = 8;
+    cpu.status = X86_STATUS_RUNNING;
+    cpu.ax = 0x0100;
+    cpu.bx = 1;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.status == X86_STATUS_FAULT);
+    assert(strstr(trace, "divide error") != NULL);
+    assert(cpu.ax == 0x0100);
+}
+
 static void test_les_loads_register_and_es_from_memory(void) {
     X86Cpu cpu;
     uint8_t memory[X86_MEMORY_SIZE] = {0};
@@ -859,6 +1036,7 @@ static void test_les_loads_register_and_es_from_memory(void) {
     assert(cpu.bx == 0x1234 && cpu.es == 0x789A);
     assert((cpu.flags & preserved_flags) == preserved_flags);
 
+    cpu.es = 0x2000;
     assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
     assert(cpu.cx == 0xBEEF && cpu.es == 0x4321);
     assert((cpu.flags & preserved_flags) == preserved_flags);
@@ -945,6 +1123,42 @@ static void test_shr_word_by_cl_register_and_memory_forms(void) {
     assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
     assert(cpu.status == X86_STATUS_FAULT);
     assert(strstr(trace, "unsupported D3 group operation 6") != NULL);
+}
+
+static void test_ror_byte_by_one_register_and_memory_forms(void) {
+    X86Cpu cpu;
+    uint8_t memory[X86_MEMORY_SIZE] = {0};
+    uint8_t disk[X86_SECTOR_SIZE] = {0};
+    char trace[128];
+    const uint16_t preserved_flags = X86_FLAG_PARITY | X86_FLAG_AUX |
+                                     X86_FLAG_ZERO | X86_FLAG_SIGN;
+
+    x86_cpu_reset(&cpu);
+    cpu.cs = 0;
+    cpu.ds = 0;
+    memory[0] = 0xD0; memory[1] = 0xC9; /* ROR CL, 1 */
+    memory[2] = 0xD0; memory[3] = 0x0E; /* ROR byte [0x0100], 1 */
+    memory[4] = 0x00; memory[5] = 0x01;
+    memory[6] = 0xD0; memory[7] = 0xD1; /* Unsupported D0 /2 */
+
+    cpu.cx = 0x0001;
+    cpu.flags |= preserved_flags;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert((cpu.cx & 0x00FF) == 0x80);
+    assert((cpu.flags & (X86_FLAG_CARRY | X86_FLAG_OVERFLOW)) ==
+           (X86_FLAG_CARRY | X86_FLAG_OVERFLOW));
+    assert((cpu.flags & preserved_flags) == preserved_flags);
+
+    memory[0x0100] = 0x02;
+    cpu.flags |= X86_FLAG_CARRY | X86_FLAG_OVERFLOW;
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(memory[0x0100] == 0x01);
+    assert((cpu.flags & (X86_FLAG_CARRY | X86_FLAG_OVERFLOW)) == 0);
+    assert((cpu.flags & preserved_flags) == preserved_flags);
+
+    assert(x86_step(&cpu, memory, disk, sizeof(disk), trace, sizeof(trace)) == 1);
+    assert(cpu.status == X86_STATUS_FAULT);
+    assert(strstr(trace, "unsupported D0 group operation 2") != NULL);
 }
 
 static void test_segment_overrides_select_memory_segment(void) {
@@ -1109,6 +1323,8 @@ static void test_string_instructions_and_repeat_prefixes(void) {
 int main(void) {
     test_reset_vector();
     test_move_add_subtract_and_halt();
+    test_xchg_ax_with_general_registers();
+    test_xchg_byte_register_and_memory_operands();
     test_relative_jump_and_unsupported_opcode();
     test_cli_sti_toggle_interrupt_flag();
     test_cld_std_toggle_direction_flag();
@@ -1116,6 +1332,7 @@ int main(void) {
     test_bios_reads_floppy_sector_to_es_bx();
     test_bios_reports_invalid_sector();
     test_bios_requests_git_backed_hard_disk_read();
+    test_bios_teletype_writes_text_video_memory();
     test_generic_interrupt_iret_and_flags_stack();
     test_modrm_register_and_memory_moves();
     test_move_segment_register_to_register_and_memory();
@@ -1125,9 +1342,11 @@ int main(void) {
     test_adc_and_sbb_consume_carry_across_operand_sizes();
     test_cbw_and_cwd_sign_extend_without_changing_flags();
     test_unsigned_multiply_byte_and_word_forms();
+    test_unsigned_divide_byte_register_memory_and_errors();
     test_unsigned_divide_word_register_memory_and_errors();
     test_les_loads_register_and_es_from_memory();
     test_shr_word_by_cl_register_and_memory_forms();
+    test_ror_byte_by_one_register_and_memory_forms();
     test_segment_overrides_select_memory_segment();
     test_string_instructions_and_repeat_prefixes();
     puts("x86 CPU tests passed");
